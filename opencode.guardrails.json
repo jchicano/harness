@@ -1,0 +1,58 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "policies": [
+    { "action": "tool.use", "resource": "shell:git push *", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:git push --force *", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:git reset --hard *", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:rm -rf *", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:rm -fr *", "effect": "deny" },
+    { "action": "tool.use", "resource": "read:*.env", "effect": "deny" },
+    { "action": "tool.use", "resource": "read:*.env.*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:cat *.env*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:grep * .env*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:head *.env*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:tail *.env*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:less *.env*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:more *.env*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:source *.env*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:sed * .env*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:awk * .env*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:cp *.env* *", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:mv *.env* *", "effect": "deny" }
+  ],
+  "agents": {
+    "harness-builder": {
+      "description": "Constructor del harness: edita y verifica, pero no publica ni toca secretos.",
+      "mode": "primary",
+      "system": "Eres el constructor del harness. Implementa solo la meta acotada, añade tests y ejecuta la verificación local. No hagas commits ni push. No leas .env ni credenciales. No desactives tests.",
+      "permissions": [
+        { "action": "edit", "resource": "*", "effect": "allow" },
+        { "action": "read", "resource": "*.env", "effect": "deny" },
+        { "action": "read", "resource": "*.env.*", "effect": "deny" },
+        { "action": "shell", "resource": "*", "effect": "allow" }
+      ]
+    },
+    "harness-planner": {
+      "description": "Planificador de solo lectura.",
+      "mode": "primary",
+      "system": "Eres el planificador del harness. Explora y propone un plan concreto. No modifiques archivos ni ejecutes comandos que escriban. No leas .env ni credenciales.",
+      "permissions": [
+        { "action": "edit", "resource": "*", "effect": "deny" },
+        { "action": "read", "resource": "*.env", "effect": "deny" },
+        { "action": "read", "resource": "*.env.*", "effect": "deny" },
+        { "action": "shell", "resource": "*", "effect": "allow" }
+      ]
+    },
+    "harness-reviewer": {
+      "description": "Revisor independiente de solo lectura.",
+      "mode": "primary",
+      "system": "Eres el revisor independiente del harness. Revisa el diff exacto contra la meta. No modifiques archivos. Devuelve solo el JSON de veredicto solicitado. Si hay dudas, CHANGES_REQUESTED. No leas .env ni credenciales.",
+      "permissions": [
+        { "action": "edit", "resource": "*", "effect": "deny" },
+        { "action": "read", "resource": "*.env", "effect": "deny" },
+        { "action": "read", "resource": "*.env.*", "effect": "deny" },
+        { "action": "shell", "resource": "*", "effect": "allow" }
+      ]
+    }
+  }
+}

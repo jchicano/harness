@@ -1,0 +1,198 @@
+{
+  "version": 2,
+  "base_projects": "/Users/mac/projects",
+  "obsidian_harness_dir": "/Users/mac/obsidian-harness/_Harness",
+  "default_preset": "eco",
+  "default_mode": "standard",
+  "max_verify_retries": 2,
+  "max_review_rounds": 1,
+  "require_clean_tree": true,
+  "trace_redaction": true,
+  "max_diff_chars": 60000,
+  "max_file_bytes": 262144,
+  "command_timeout": 300,
+  "blocking_severities": ["high", "medium"],
+  "ignore_dirs": [
+    ".git",
+    "node_modules",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".ruff_cache",
+    "dist",
+    "build",
+    ".next",
+    ".turbo",
+    "runs"
+  ],
+  "presets": {
+    "base": {
+      "builder": {
+        "cli": "opencode",
+        "args_template": ["run", "--format", "json"],
+        "stdin_prompt": true,
+        "agent": "harness-builder",
+        "model": "opencode-go/deepseek-v4.1-flash",
+        "model_profile": "opencode-delegator",
+        "timeout": 600
+      },
+      "planner": {
+        "cli": "opencode",
+        "args_template": ["run", "--format", "json"],
+        "stdin_prompt": true,
+        "agent": "harness-planner",
+        "model": "opencode-go/deepseek-v4.1-flash",
+        "model_profile": "planner",
+        "timeout": 300
+      },
+      "reviewer": {
+        "cli": "opencode",
+        "args_template": ["run", "--format", "json"],
+        "stdin_prompt": true,
+        "agent": "harness-reviewer",
+        "model": "opencode-go/glm-5.3-flash",
+        "model_profile": "strict-auditor",
+        "timeout": 420
+      }
+    },
+    "eco": {
+      "extends": "base"
+    },
+    "deep": {
+      "extends": "base",
+      "builder": {
+        "model": "opencode-go/deepseek-v4-pro",
+        "timeout": 900,
+        "extra_args": ["--thinking"]
+      },
+      "planner": {
+        "model": "opencode-go/deepseek-v4-pro",
+        "timeout": 420
+      },
+      "reviewer": {
+        "model": "opencode-go/kimi-k3.1-pro",
+        "timeout": 600
+      }
+    },
+    "pi": {
+      "extends": "base",
+      "builder": {
+        "cli": "pi",
+        "args_template": ["--prompt", "{prompt}"],
+        "stdin_prompt": false,
+        "agent": null,
+        "model": null,
+        "model_profile": "claude-or-reasoning",
+        "timeout": 600
+      },
+      "planner": {
+        "cli": "pi",
+        "args_template": ["--prompt", "{prompt}"],
+        "stdin_prompt": false,
+        "agent": null,
+        "model": null,
+        "model_profile": "planner",
+        "timeout": 420
+      },
+      "reviewer": {
+        "cli": "pi",
+        "args_template": ["--prompt", "{prompt}"],
+        "stdin_prompt": false,
+        "agent": null,
+        "model": null,
+        "model_profile": "strict-auditor",
+        "timeout": 420
+      }
+    }
+  },
+  "model_profiles": {
+    "opencode-delegator": "Trabaja de forma estructurada y por fases cortas. Explora antes de editar, reutiliza patrones del repositorio, implementa cambios acotados y ejecuta la verificación local antes de terminar. No hagas commits ni push.",
+    "planner": "Actúa en modo solo lectura. No modifiques archivos. Produce un plan concreto, verificable y acotado a la meta: archivos, enfoque, casos borde, riesgos y comandos de verificación.",
+    "strict-auditor": "Actúa como revisor técnico exigente y solo lectura. Señala únicamente bugs reales, fallos de seguridad, edge cases sin cubrir, código sucio o tests debilitados. Devuelve el veredicto en el JSON solicitado. Si hay dudas, falla en cerrado (CHANGES_REQUESTED).",
+    "claude-or-reasoning": "Antes de editar, analiza los archivos afectados y los casos borde. No des por hecho ningún paso que no hayas verificado en terminal. Mantén el alcance estrictamente acotado a la meta.",
+    "pi-local": "Trabaja con el CLI Pi. Respeta las mismas reglas de alcance, verificación y seguridad que el resto de motores."
+  },
+  "repos": {
+    "harness": {
+      "verify_commands": [
+        ["python3", "-m", "unittest", "discover", "-s", "tests", "-v"]
+      ],
+      "eval_commands": [
+        ["python3", "harness.py", "check"]
+      ],
+      "protected_paths": ["config.json", "harness.py", "setup.sh"]
+    },
+    "harness-sandbox": {
+      "verify_commands": [
+        ["python3", "-m", "unittest", "discover", "-s", "tests", "-v"]
+      ],
+      "eval_commands": [
+        ["python3", "-c", "from slugify import slugify; assert slugify('  Hola Mundo  ') == 'hola-mundo'"]
+      ],
+      "protected_paths": ["README.md"]
+    },
+    "repo1": {
+      "verify_commands": [
+        ["pytest", "-q"]
+      ],
+      "eval_commands": []
+    },
+    "repo2": {
+      "verify_commands": [
+        ["npm", "run", "lint"],
+        ["npm", "test", "--", "--watchAll=false"]
+      ],
+      "eval_commands": []
+    }
+  },
+  "blocked_patterns": [
+    "rm -rf /",
+    "git push --force",
+    "git reset --hard",
+    "chmod -R 777 /",
+    ":(){:|:&};:"
+  ],
+  "forbidden_diff_patterns": [
+    "pdb.set_trace()",
+    "import pdb; pdb",
+    "AWS_SECRET_ACCESS_KEY",
+    "-----BEGIN RSA PRIVATE KEY-----",
+    "-----BEGIN OPENSSH PRIVATE KEY-----"
+  ],
+  "warn_diff_patterns": [
+    "breakpoint()",
+    "debugger;",
+    "console.log("
+  ],
+  "test_weakening_patterns": [
+    "pytest.mark.skip",
+    "pytest.mark.xfail",
+    "@unittest.skip",
+    ".only(",
+    "xit(",
+    "xdescribe(",
+    "it.skip(",
+    "test.skip("
+  ],
+  "high_risk_keywords": [
+    "migration",
+    "migración",
+    "auth",
+    "autenticación",
+    "payment",
+    "pago",
+    "security",
+    "seguridad",
+    "deploy",
+    "despliegue",
+    "database",
+    "base de datos",
+    "schema",
+    "secret",
+    "token",
+    "permisos",
+    "cripto"
+  ]
+}

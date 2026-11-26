@@ -1,0 +1,318 @@
+# Harness doméstico multi-agente
+
+Orquestador en Python para ejecutar tareas de desarrollo con agentes de IA
+(OpenCode por defecto), memoria en Markdown dentro de Obsidian, revisión
+cruzada obligatoria y verificación determinista.
+
+La idea es sencilla: tú escribes **una meta verificable** en Obsidian, el
+harness lanza un planificador, un constructor y un revisor independiente, y
+solo declara éxito si el diff pasa la revisión **y** los comandos de
+verificación. Nada de "el agente dijo que terminó".
+
+---
+
+## Requisitos
+
+- macOS (probado en macOS con zsh).
+- Python 3.9+ (solo biblioteca estándar).
+- `git` para el repositorio objetivo.
+- [OpenCode](https://opencode.ai) instalado y autenticado (`opencode` en el PATH).
+- Opcional: `pi` si quieres usar el preset `pi`.
+
+Comprueba el entorno:
+
+```bash
+python3 /Users/mac/projects/harness/harness.py check
+```
+
+---
+
+## Puesta en marcha
+
+```bash
+# 1. Crea la estructura de Obsidian, runs/, tests/ y los guardrails de OpenCode.
+bash /Users/mac/projects/harness/setup.sh
+
+# 2. Diagnóstico determinista.
+python3 /Users/mac/projects/harness/harness.py check
+
+# 3. Auditoría de un repositorio concreto.
+python3 /Users/mac/projects/harness/harness.py audit mi-repo
+```
+
+`setup.sh` es **idempotente**: no sobrescribe memoria, reglas, skills ni
+configuración existente. Solo crea lo que falta y fusiona los guardrails de
+OpenCode en `/Users/mac/projects/opencode.json`.
+
+---
+
+## Escribir una meta
+
+La meta es el contrato de la ejecución. Vive en:
+
+```text
+/Users/mac/obsidian-harness/_Harness/Proyectos/<repo>/meta-actual.md
+```
+
+Si no existe la meta del proyecto, se usa la global
+(`Proyectos/meta-actual.md`), pero el harness avisa: mezclar metas entre
+repos contamina el contexto. Plantilla recomendada:
+
+```markdown
+# Meta — mi-repo
+
+- **Objetivo:** Una sola funcionalidad o arreglo, descrito de forma verificable.
+- **Criterios de aceptación:**
+  - Caso feliz concreto.
+  - Caso borde concreto.
+  - Comando que demuestra que funciona.
+- **Fuera de alcance:**
+  - Lo que el agente NO debe tocar.
+```
+
+---
+
+## Ejecutar una tarea
+
+```bash
+# Flujo estándar: plan -> implementación -> revisión -> verificación.
+python3 harness.py run mi-repo --skill feature-nueva --preset eco
+
+# Modo rápido: sin plan ni revisión (solo para cambios triviales).
+python3 harness.py mi-repo --skill bugfix --mode quick
+
+# Modo profundo: revisión final extra tras la verificación.
+python3 harness.py mi-repo --skill feature-nueva --mode deep
+
+# Ver qué haría sin invocar agentes ni tocar archivos.
+python3 harness.py mi-repo --dry-run
+
+# Forzar la aprobación de guardrails (main/master, árbol sucio, automejora).
+python3 harness.py mi-repo --yes
+```
+
+### Flags útiles
+
+| Flag | Efecto |
+| :--- | :--- |
+| `--skill <nombre>` | Skill de `_Harness/Skills/<nombre>.md` (o `Proyectos/<repo>/Skills/`). |
+| `--preset base\|eco\|deep\|pi` | Selecciona modelos/CLIs del preset. |
+| `--mode quick\|standard\|deep\|auto` | `auto` elige `quick` si la meta es corta y no es de alto riesgo. |
+| `--meta <ruta>` | Usa una meta alternativa. |
+| `--model-builder` / `--model-reviewer` | Sobrescribe el modelo de cada rol. |
+| `--agent-builder` / `--agent-reviewer` | Sobrescribe el agente de OpenCode. |
+| `--verify-cmd "<comando>"` | Añade un comando de verificación extra (repetible). |
+| `--allow-dirty` | Permite trabajar con cambios sin commit (el diff los incluirá). |
+| `--skip-review` | Omite la revisión cruzada (no recomendado). |
+| `--force` | Continúa aunque el revisor rechace (queda marcado en la traza). |
+| `--worktree <nombre>` | Ejecuta en un worktree aislado con rama propia. |
+| `--worktree-backend auto\|git\|orca` | `auto` usa Orca si estás dentro del ADE y el repo está registrado; si no, git. |
+| `--repo-path <ruta>` | Ejecuta sobre un checkout exacto (p. ej. un worktree de Orca) fuera de `base_projects`. |
+| `--repo-name <nombre>` | Nombre lógico para memoria/config al usar `--repo-path`. |
+| `--yes` | Aprueba automáticamente los guardrails (main/master, árbol sucio, automejora). |
+| `--dry-run` | Valida configuración y muestra comandos sin ejecutar agentes. |
+| `--json` | Salida final en JSON (útil para scripts). |
+
+---
+
+## Trabajar desde Orca
+
+El harness detecta el contexto de Orca (versión, workspace, terminal) y lo
+registra en `environment.orca` dentro de la traza. No necesita el ADE para
+funcionar, pero se integra con él de dos formas.
+
+**Worktrees gestionados por Orca.** Dentro del ADE, `--worktree <nombre>` usa
+Orca por defecto si el repo está registrado como proyecto:
+
+```bash
+python3 harness.py run mi-repo --skill feature-nueva --worktree fix-login --yes
+# → /Users/mac/orca/workspaces/mi-repo/fix-login, visible en Orca
+```
+
+Si el repo no está registrado en Orca, cae a `git worktree` con un aviso.
+Puedes forzar el backend con `--worktree-backend git|orca`. El worktree de
+Orca se crea con `--setup skip` y sin cambiar la vista activa.
+
+**Ejecutar sobre un worktree ya abierto.** Si creaste el worktree desde Orca,
+apunta el harness a su ruta exacta:
+
+```bash
+python3 harness.py --repo-path /Users/mac/orca/workspaces/mi-repo/fix-login \
+  --repo-name mi-repo --skill bugfix
+```
+
+`--repo-name` decide qué meta, reglas, instintos y `verify_commands` se usan.
+Si se omite, en un layout `.../orca/workspaces/<repo>/<worktree>` se toma
+`<repo>`; en cualquier otro caso, el nombre de la carpeta.
+
+---
+
+## Cómo decide el harness
+
+1. **Preflight.** Valida rutas, CLIs, meta y comandos de verificación.
+   - Rama `main`/`master` → requiere aprobación humana (`--yes` o TTY).
+   - Árbol sucio → requiere aprobación o `--allow-dirty`.
+   - Repo sin git → funciona por snapshots, pero avisa de que no hay rollback.
+   - Objetivo = el propio harness → aprobación humana explícita.
+2. **Planificación.** El planificador (solo lectura) propone archivos, enfoque,
+   casos borde, verificación y riesgos.
+3. **Implementación.** El constructor implementa y añade tests.
+4. **Revisión cruzada.** El revisor recibe el **diff exacto** (incluye archivos
+   nuevos) y devuelve un JSON:
+   ```json
+   {"verdict":"APPROVED","summary":"...","findings":[]}
+   ```
+   Si devuelve `CHANGES_REQUESTED`, el constructor corrige y se repite hasta
+   `max_review_rounds`. Si sigue sin aprobar, la ejecución **falla** (salvo
+   `--force`). El revisor es de solo lectura: si modifica el repo, se aborta.
+5. **Verificación determinista.** Ejecuta `verify_commands` + `eval_commands`,
+   `git diff --check` y escanea el diff en busca de secretos, patrones
+   prohibidos, tests debilitados y rutas protegidas. Si falla, pide corrección
+   y reintenta hasta `max_verify_retries`.
+6. **Cierre.** Solo entonces marca `success`, guarda la traza redactada en
+   `runs/` y actualiza instintos/regresiones. **Nunca hace commit ni push.**
+
+---
+
+## Memoria
+
+```text
+_Harness/
+├── Proyectos/
+│   ├── meta-actual.md          # meta global (fallback)
+│   └── <repo>/
+│       ├── meta-actual.md      # meta específica (recomendada)
+│       ├── reglas-codigo.md    # reglas del repo
+│       └── instintos.md        # instintos del repo
+├── Memoria/
+│   ├── reglas-codigo.md        # reglas globales
+│   ├── instintos.md            # instintos globales (con scope [repo])
+│   └── regresiones.md          # fallos y motivos
+└── Skills/
+    ├── feature-nueva.md
+    └── bugfix.md
+```
+
+Formato de instinto:
+
+```text
+- [confianza: 7] [visto: 3] [mi-repo] regla atómica *(actualizado: 2026-11-26)*
+```
+
+- `confianza` sube/baja con cada ejecución (1–10).
+- `visto` cuenta cuántas veces se ha observado.
+- `[repo]` limita el instinto a ese proyecto.
+- Los instintos de proyecto con confianza ≥ 8 y vistos ≥ 3 se promocionan a
+  global **manteniendo el scope del repo**, para no contaminar otros proyectos.
+
+---
+
+## Presets y modelos
+
+`config.json` define presets con herencia (`extends`):
+
+- `base`: OpenCode para planner, builder y reviewer.
+- `eco`: hereda de `base` (por defecto).
+- `deep`: modelos más potentes, más timeout y `--thinking`.
+- `pi`: usa el CLI `pi`; falla con un mensaje claro si no está instalado.
+
+Los agentes `harness-builder`, `harness-planner` y `harness-reviewer` se
+declaran en `/Users/mac/projects/opencode.json` (creado/actualizado por
+`setup.sh`) con permisos restringidos. Si no existen, el harness cae a los
+agentes nativos `build`/`plan` y avisa.
+
+> Los modelos del preset deben existir en tu cuenta. Compruébalos con
+> `opencode models`.
+
+---
+
+## Guardrails
+
+`setup.sh` fusiona en `/Users/mac/projects/opencode.json`:
+
+- Políticas que deniegan `git push`, `git reset --hard`, `rm -rf`, `rm -fr`,
+  `chmod -R 777` y lecturas directas de `.env`.
+- Agentes `harness-*` con `edit` denegado para planner/reviewer.
+
+Además, el harness:
+
+- Bloquea la ejecución si el diff contiene secretos de alta confianza
+  (ignorando placeholders como `os.environ[...]`).
+- Redacta secretos en trazas y diffs guardados.
+- Detecta tests debilitados (`skip`, `only`, `xfail`) y rutas protegidas.
+- Exige árbol limpio (o aprobación explícita) para que el diff sea atribuible.
+
+> Las políticas de OpenCode son globales para `/Users/mac/projects`. Si te
+> estorban para trabajo manual, edita `opencode.json` y elimina las políticas
+> que no quieras; el harness seguirá funcionando con sus propios guardrails.
+
+---
+
+## Automejora
+
+```bash
+# Analiza las trazas y escribe propuestas en runs/evolve-*.md.
+python3 harness.py evolve
+
+# Además, registra las propuestas como instintos globales de baja confianza.
+python3 harness.py evolve --apply
+```
+
+`evolve` **nunca** modifica `config.json` ni el propio `harness.py`. Las
+propuestas se revisan a mano. Cualquier cambio en el harness se ejecuta con
+aprobación humana explícita (o `--yes`).
+
+---
+
+## Auditoría determinista
+
+```bash
+python3 harness.py check          # configuración, CLIs y rutas
+python3 harness.py audit mi-repo  # incluye estado del repo y memoria
+python3 harness.py audit mi-repo --json
+```
+
+Puntúa por categorías (Config, CLIs, Repositorio, Memoria, Calidad,
+Seguridad, Observabilidad, Recuperación, Documentación, Automejora) y muestra
+las 3 acciones más útiles.
+
+---
+
+## Tests
+
+```bash
+cd /Users/mac/projects/harness
+python3 -m unittest discover -s tests -v
+```
+
+La suite no invoca modelos ni red: cubre presets, diff con untracked, modo
+snapshot, secretos, veredicto, memoria, auditoría, evolución, worktrees y un
+flujo end-to-end con un CLI falso.
+
+### Banco de pruebas real
+
+`/Users/mac/projects/harness-sandbox` es un repo git de demostración con su
+propia meta (`Proyectos/harness-sandbox/meta-actual.md`) y verificación
+`unittest`. Sirve para probar el flujo completo con agentes reales sin tocar
+tus proyectos:
+
+```bash
+python3 harness.py run harness-sandbox --skill feature-nueva --preset eco --yes
+```
+
+---
+
+## Estructura
+
+```text
+/Users/mac/projects/harness/
+├── harness.py                  # motor
+├── config.json                 # presets, repos, seguridad
+├── setup.sh                    # inicialización idempotente
+├── opencode.guardrails.json    # plantilla de referencia
+├── tests/test_harness.py       # suite unittest
+├── runs/                       # trazas, diffs, índices y propuestas
+├── README.md
+├── DOCUMENTACION_HARNESS.md
+└── RECURSOS_INTEGRADOS.md      # qué se adoptó de cada recurso externo
+```

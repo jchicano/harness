@@ -1,0 +1,1999 @@
+#!/usr/bin/env python3
+"""Harness doméstico multi-agente con memoria en Obsidian.
+
+Cambios principales de la v2 (ver RECURSOS_INTEGRADOS.md):
+- La revisión cruzada es un gate real: si el revisor no aprueba, no se declara éxito.
+- El diff incluye staged, unstaged y archivos nuevos (antes los untracked eran invisibles).
+- Memoria y meta por proyecto, con instintos atómicos y promoción a globales.
+- Auditoría determinista (`audit`), diagnóstico (`check`) y evolución desde trazas (`evolve`).
+- Guardrails: árbol limpio, lock por repo, escaneo de secretos, agente revisor de solo lectura.
+- Compatible con OpenCode v2 y con Pi cuando esté instalado.
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import datetime as dt
+import difflib
+import fnmatch
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Tuple
+
+HARNESS_DIR = Path(__file__).resolve().parent
+CONFIG_PATH = HARNESS_DIR / "config.json"
+RUNS_DIR = HARNESS_DIR / "runs"
+LOCK_PATH = RUNS_DIR / ".lock"
+
+DEFAULT_IGNORE_DIRS = {
+    ".git", "node_modules", ".venv", "venv", "__pycache__", ".mypy_cache",
+    ".pytest_cache", ".ruff_cache", "dist", "build", ".next", ".turbo", "runs",
+}
+
+# Patrones de secretos de alta confianza. Se aplican a las líneas añadidas del diff.
+SECRET_PATTERNS: List[Tuple[str, re.Pattern]] = [
+    ("aws_access_key", re.compile(r"AKIA[0-9A-Z]{16}")),
+    ("private_key", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----")),
+    ("github_token", re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}")),
+    ("slack_token", re.compile(r"xox[baprs]-[A-Za-z0-9-]{10,}")),
+    ("openai_key", re.compile(r"sk-[A-Za-z0-9]{20,}")),
+    ("google_api_key", re.compile(r"AIza[0-9A-Za-z\-_]{35}")),
+    ("bearer", re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._\-]{20,}")),
+    ("assignment", re.compile(
+        r"(?i)\b(api[_-]?key|secret|token|password|passwd)\b\s*[:=]\s*['\"]([^'\"]{12,})['\"]"
+    )),
+]
+
+PLACEHOLDER_HINTS = (
+    "your_", "your-", "example", "placeholder", "changeme", "change_me",
+    "os.environ", "getenv", "process.env", "redacted", "xxxx", "...",
+    "<", ">", "${", "{{",
+)
+
+
+# ---------------------------------------------------------------------------
+# Utilidades básicas
+# ---------------------------------------------------------------------------
+
+def now_iso() -> str:
+    return dt.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def today() -> str:
+    return dt.date.today().isoformat()
+
+
+def sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
+
+
+def truncate(text: str, limit: int) -> str:
+    text = text or ""
+    if len(text) <= limit:
+        return text
+    return text[:limit] + f"\n... [truncado, {len(text) - limit} caracteres más]"
+
+
+def read_text(path: Path, default: str = "") -> str:
+    try:
+        return path.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return default
+
+
+def write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+def redact(text: str) -> str:
+    if not isinstance(text, str):
+        return text
+    out = text
+    for name, pattern in SECRET_PATTERNS:
+        out = pattern.sub(f"[REDACTED:{name}]", out)
+    return out
+
+
+def redact_obj(value: Any) -> Any:
+    if isinstance(value, str):
+        return redact(value)
+    if isinstance(value, list):
+        return [redact_obj(v) for v in value]
+    if isinstance(value, dict):
+        return {k: redact_obj(v) for k, v in value.items()}
+    return value
+
+
+def ask_human_approval(reason: str, assume_yes: bool = False) -> bool:
+    if assume_yes:
+        return True
+    print(f"\n🛑 APROBACIÓN HUMANA REQUERIDA: {reason}", file=sys.stderr)
+    if not sys.stdin.isatty():
+        print("   (sin terminal interactiva: se deniega; usa --yes para aprobar explícitamente)", file=sys.stderr)
+        return False
+    answer = input("¿Autorizas continuar? [s/N]: ").strip().lower()
+    return answer in {"s", "si", "sí", "y", "yes"}
+
+
+# ---------------------------------------------------------------------------
+# Configuración y presets
+# ---------------------------------------------------------------------------
+
+def load_config(path: Path = CONFIG_PATH) -> Dict[str, Any]:
+    if not path.exists():
+        raise SystemExit(f"❌ No existe la configuración: {path}")
+    try:
+        cfg = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise SystemExit(f"❌ config.json inválido: {exc}")
+    if not isinstance(cfg, dict):
+        raise SystemExit("❌ config.json debe contener un objeto JSON")
+    return cfg
+
+
+def _deep_merge(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any]:
+    for key, value in override.items():
+        if isinstance(value, dict) and isinstance(base.get(key), dict):
+            _deep_merge(base[key], value)
+        else:
+            base[key] = copy.deepcopy(value)
+    return base
+
+
+def resolve_preset(cfg: Dict[str, Any], name: str, stack: Optional[List[str]] = None) -> Dict[str, Any]:
+    """Resuelve herencia de presets. Detecta ciclos sin falsos positivos en diamantes."""
+    presets = cfg.get("presets", {})
+    if name not in presets:
+        raise SystemExit(f"❌ Preset no encontrado en config.json: '{name}'")
+    stack = stack or []
+    if name in stack:
+        raise SystemExit(f"❌ Herencia circular en presets: {' -> '.join(stack + [name])}")
+    node = copy.deepcopy(presets[name])
+    parent = node.pop("extends", None)
+    base = resolve_preset(cfg, parent, stack + [name]) if parent else {}
+    return _deep_merge(base, node)
+
+
+def resolve_repo_path(base: Path, name: str) -> Path:
+    base = base.resolve()
+    candidate = (base / name).resolve()
+    try:
+        candidate.relative_to(base)
+    except ValueError:
+        raise SystemExit(f"❌ Repositorio fuera de {base}: {candidate}")
+    if candidate == base:
+        raise SystemExit("❌ El repositorio no puede ser la carpeta base")
+    return candidate
+
+
+def default_repo_name(path: Path) -> str:
+    """Nombre lógico para memoria/config de un checkout explícito.
+
+    En Orca los worktrees viven en .../orca/workspaces/<repo>/<worktree>; usar
+    el nombre del worktree como proyecto fragmentaría la memoria. En ese caso
+    se usa el nombre del repo. En cualquier otro sitio, el nombre de la carpeta.
+    """
+    if path.parent.parent.name == "workspaces" and path.parent.parent.parent.name == "orca":
+        return path.parent.name
+    return path.name
+
+
+def orca_command() -> Optional[str]:
+    return os.environ.get("ORCA_CLI_COMMAND") or shutil.which("orca")
+
+
+def in_orca() -> bool:
+    return bool(os.environ.get("ORCA_WORKTREE_ID") or os.environ.get("ORCA_TERMINAL_HANDLE"))
+
+
+def select_worktree_backend(requested: Optional[str], orca_available: bool) -> str:
+    if requested in {"git", "orca"}:
+        return requested
+    return "orca" if orca_available else "git"
+
+
+def detect_environment() -> Dict[str, Any]:
+    """Contexto útil para las trazas; nunca incluye tokens ni secretos."""
+    env: Dict[str, Any] = {
+        "platform": sys.platform,
+        "python": ".".join(str(part) for part in sys.version_info[:3]),
+        "cwd": str(Path.cwd()),
+    }
+    orca = {
+        key: os.environ[var]
+        for key, var in (
+            ("app_version", "ORCA_APP_VERSION"),
+            ("worktree_id", "ORCA_WORKTREE_ID"),
+            ("workspace_id", "ORCA_WORKSPACE_ID"),
+            ("terminal_handle", "ORCA_TERMINAL_HANDLE"),
+        )
+        if os.environ.get(var)
+    }
+    if orca:
+        env["orca"] = orca
+    return env
+
+
+def verify_commands_for(cfg: Dict[str, Any], repo: str, overrides: Optional[List[str]] = None) -> List[List[str]]:
+    commands: List[List[str]] = []
+    repo_cfg = cfg.get("repos", {}).get(repo, {})
+    for item in repo_cfg.get("verify_commands", []):
+        commands.append(shlex.split(item) if isinstance(item, str) else list(item))
+    for item in overrides or []:
+        commands.append(shlex.split(item))
+    return commands
+
+
+# ---------------------------------------------------------------------------
+# Procesos
+# ---------------------------------------------------------------------------
+
+@dataclass
+class ProcessResult:
+    ok: bool
+    stdout: str
+    stderr: str
+    duration_s: float
+    timed_out: bool = False
+    returncode: int = 0
+
+
+def run_process(cmd: List[str], cwd: Path, input_text: Optional[str] = None,
+                timeout: int = 300, env: Optional[Dict[str, str]] = None) -> ProcessResult:
+    started = time.monotonic()
+    # OpenCode (y otros CLIs) resuelven el proyecto con PWD, no con el cwd real
+    # del proceso. Si no lo sincronizamos, el agente escribe en el directorio
+    # desde el que se lanzó el harness en vez de en el repositorio objetivo.
+    child_env = dict(env) if env is not None else os.environ.copy()
+    try:
+        child_env["PWD"] = str(Path(cwd).resolve())
+    except OSError:
+        pass
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(cwd),
+            stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            start_new_session=True,
+            env=child_env,
+        )
+    except FileNotFoundError:
+        return ProcessResult(False, "", f"Ejecutable no encontrado: {cmd[0]}", 0.0, False, 127)
+    except OSError as exc:
+        return ProcessResult(False, "", f"No se pudo ejecutar {cmd[0]}: {exc}", 0.0, False, 126)
+
+    timed_out = False
+    try:
+        out, err = proc.communicate(input_text, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        try:
+            out, err = proc.communicate(timeout=10)
+        except Exception:
+            out, err = "", ""
+
+    duration = round(time.monotonic() - started, 2)
+    if timed_out:
+        err = (err + f"\nTimeout ({timeout}s) ejecutando: {' '.join(cmd)}").strip()
+    return ProcessResult(
+        ok=proc.returncode == 0 and not timed_out,
+        stdout=out or "",
+        stderr=err or "",
+        duration_s=duration,
+        timed_out=timed_out,
+        returncode=proc.returncode if proc.returncode is not None else -1,
+    )
+
+
+def git(repo: Path, *args: str, timeout: int = 20) -> ProcessResult:
+    return run_process(["git", *args], repo, timeout=timeout)
+
+
+def is_git_repo(repo: Path) -> bool:
+    res = git(repo, "rev-parse", "--is-inside-work-tree", timeout=10)
+    return res.ok and res.stdout.strip() == "true"
+
+
+def git_branch(repo: Path) -> str:
+    res = git(repo, "rev-parse", "--abbrev-ref", "HEAD")
+    return res.stdout.strip() if res.ok else ""
+
+
+def git_head(repo: Path) -> str:
+    res = git(repo, "rev-parse", "HEAD")
+    return res.stdout.strip() if res.ok else ""
+
+
+def git_status(repo: Path) -> str:
+    res = git(repo, "status", "--porcelain")
+    return res.stdout.strip() if res.ok else ""
+
+
+def git_diff_check(repo: Path) -> Tuple[bool, str]:
+    res = git(repo, "diff", "--check")
+    return res.ok, (res.stdout + res.stderr).strip()
+
+
+# ---------------------------------------------------------------------------
+# Diff completo (incluye untracked y repos sin git)
+# ---------------------------------------------------------------------------
+
+@dataclass
+class DiffSnapshot:
+    text: str
+    hash: str
+    files: List[str]
+    status: str = ""
+    is_git: bool = False
+
+
+def _read_text_file(path: Path, max_bytes: int) -> Optional[str]:
+    try:
+        if not path.is_file():
+            return None
+        if path.stat().st_size > max_bytes:
+            return None
+        data = path.read_bytes()
+    except OSError:
+        return None
+    if b"\x00" in data[:4096]:
+        return None
+    return data.decode("utf-8", errors="replace")
+
+
+def snapshot_tree(repo: Path, cfg: Dict[str, Any]) -> Dict[str, bytes]:
+    ignore = set(cfg.get("ignore_dirs", DEFAULT_IGNORE_DIRS)) | DEFAULT_IGNORE_DIRS
+    max_bytes = int(cfg.get("max_file_bytes", 262144))
+    snapshot: Dict[str, bytes] = {}
+    total = 0
+    for root, dirs, files in os.walk(repo):
+        dirs[:] = [d for d in dirs if d not in ignore]
+        for filename in files:
+            path = Path(root) / filename
+            try:
+                if path.stat().st_size > max_bytes:
+                    continue
+                data = path.read_bytes()
+            except OSError:
+                continue
+            if b"\x00" in data[:4096]:
+                continue
+            rel = str(path.relative_to(repo))
+            snapshot[rel] = data
+            total += len(data)
+            if total > 50_000_000:
+                return snapshot
+    return snapshot
+
+
+def diff_snapshots(before: Dict[str, bytes], after: Dict[str, bytes], max_chars: int) -> str:
+    parts: List[str] = []
+    for rel in sorted(set(before) | set(after)):
+        old = before.get(rel)
+        new = after.get(rel)
+        if old == new:
+            continue
+        if old is None and new is not None:
+            text = new.decode("utf-8", errors="replace")
+            parts.append(f"diff --git a/{rel} b/{rel}\nnew file mode 100644\n--- /dev/null\n+++ b/{rel}")
+            parts.extend("+" + line for line in text.splitlines())
+        elif new is None and old is not None:
+            text = old.decode("utf-8", errors="replace")
+            parts.append(f"diff --git a/{rel} b/{rel}\ndeleted file mode 100644\n--- a/{rel}\n+++ /dev/null")
+            parts.extend("-" + line for line in text.splitlines())
+        else:
+            old_text = (old or b"").decode("utf-8", errors="replace").splitlines()
+            new_text = (new or b"").decode("utf-8", errors="replace").splitlines()
+            parts.append(f"diff --git a/{rel} b/{rel}")
+            parts.extend(difflib.unified_diff(
+                old_text, new_text, fromfile=f"a/{rel}", tofile=f"b/{rel}", lineterm=""
+            ))
+    return "\n".join(parts)[:max_chars]
+
+
+def collect_diff(repo: Path, cfg: Dict[str, Any],
+                 baseline: Optional[Dict[str, bytes]] = None) -> DiffSnapshot:
+    max_chars = int(cfg.get("max_diff_chars", 60000))
+    max_bytes = int(cfg.get("max_file_bytes", 262144))
+
+    if is_git_repo(repo):
+        status = git_status(repo)
+        head = git_head(repo)
+        parts: List[str] = []
+        if head:
+            parts.append(git(repo, "diff", "--no-color", "--unified=3", "HEAD").stdout)
+        else:
+            parts.append(git(repo, "diff", "--no-color", "--unified=3").stdout)
+            parts.append(git(repo, "diff", "--no-color", "--cached", "--unified=3").stdout)
+
+        untracked = git(repo, "ls-files", "--others", "--exclude-standard").stdout.splitlines()
+        for rel in untracked:
+            path = repo / rel
+            content = _read_text_file(path, max_bytes)
+            if content is None:
+                parts.append(f"diff --git a/{rel} b/{rel}\nnew file (binario o demasiado grande)\n")
+                continue
+            parts.append(
+                f"diff --git a/{rel} b/{rel}\nnew file mode 100644\n--- /dev/null\n+++ b/{rel}\n"
+                + "\n".join("+" + line for line in content.splitlines())
+            )
+
+        text = "\n".join(part for part in parts if part.strip())
+        files = sorted(set(re.findall(r"^diff --git a/(.+?) b/", text, re.M)))
+        if not text.strip() and status:
+            text = f"STATUS (sin diff textual):\n{status}"
+        text = text[:max_chars]
+        return DiffSnapshot(text=text, hash=sha256_text(text), files=files, status=status, is_git=True)
+
+    after = snapshot_tree(repo, cfg)
+    text = diff_snapshots(baseline or {}, after, max_chars)
+    files = sorted(set(re.findall(r"^diff --git a/(.+?) b/", text, re.M)))
+    return DiffSnapshot(text=text, hash=sha256_text(text), files=files, status="", is_git=False)
+
+
+# ---------------------------------------------------------------------------
+# Seguridad
+# ---------------------------------------------------------------------------
+
+def _is_placeholder(value: str) -> bool:
+    lowered = value.lower()
+    return any(hint in lowered for hint in PLACEHOLDER_HINTS)
+
+
+def scan_diff(diff: str, cfg: Dict[str, Any], changed_files: Optional[List[str]] = None,
+              repo_cfg: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
+    findings: List[Dict[str, Any]] = []
+    added = [line[1:] for line in diff.splitlines() if line.startswith("+") and not line.startswith("+++")]
+
+    for line in added:
+        for name, pattern in SECRET_PATTERNS:
+            match = pattern.search(line)
+            if match and not _is_placeholder(match.group(0)):
+                findings.append({
+                    "kind": "secret", "severity": "high", "pattern": name,
+                    "detail": truncate(line.strip(), 200),
+                })
+        for pattern in cfg.get("forbidden_diff_patterns", []):
+            if pattern.lower() in line.lower():
+                findings.append({
+                    "kind": "forbidden", "severity": "high", "pattern": pattern,
+                    "detail": truncate(line.strip(), 200),
+                })
+        for pattern in cfg.get("warn_diff_patterns", []):
+            if pattern.lower() in line.lower():
+                findings.append({
+                    "kind": "debug", "severity": "low", "pattern": pattern,
+                    "detail": truncate(line.strip(), 200),
+                })
+        for pattern in cfg.get("test_weakening_patterns", []):
+            if pattern in line:
+                findings.append({
+                    "kind": "test_weakening", "severity": "medium", "pattern": pattern,
+                    "detail": truncate(line.strip(), 200),
+                })
+
+    repo_cfg = repo_cfg or {}
+    for path in changed_files or []:
+        for pattern in repo_cfg.get("protected_paths", []):
+            if fnmatch.fnmatch(path, pattern):
+                findings.append({
+                    "kind": "protected_path", "severity": "medium", "pattern": pattern,
+                    "detail": f"El cambio toca un archivo protegido: {path}",
+                })
+
+    deduped: List[Dict[str, Any]] = []
+    seen = set()
+    for finding in findings:
+        key = (finding["kind"], finding["severity"], finding.get("pattern"), finding.get("detail"))
+        if key not in seen:
+            seen.add(key)
+            deduped.append(finding)
+    return deduped
+
+
+def blocking_findings(findings: List[Dict[str, Any]], cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
+    severities = set(cfg.get("blocking_severities", ["high", "medium"]))
+    return [f for f in findings if f.get("severity") in severities]
+
+
+# ---------------------------------------------------------------------------
+# Agentes
+# ---------------------------------------------------------------------------
+
+@dataclass
+class AgentResult:
+    ok: bool
+    text: str = ""
+    error: str = ""
+    duration_s: float = 0.0
+    cost: float = 0.0
+    tokens: Dict[str, int] = field(default_factory=dict)
+    session_id: str = ""
+    raw: str = ""
+    command: List[str] = field(default_factory=list)
+
+
+def available_opencode_agents(repo: Path) -> List[str]:
+    res = run_process(["opencode", "debug", "agents"], repo, timeout=20)
+    if not res.ok:
+        return []
+    try:
+        data = json.loads(res.stdout)
+        return [item.get("id", "") for item in data if isinstance(item, dict)]
+    except json.JSONDecodeError:
+        return []
+
+
+def resolve_agent_name(repo: Path, requested: Optional[str], fallback: str,
+                       cache: Dict[str, List[str]]) -> str:
+    if not requested:
+        return fallback
+    if "agents" not in cache:
+        cache["agents"] = available_opencode_agents(repo)
+    if not cache["agents"] or requested in cache["agents"]:
+        return requested
+    return fallback
+
+
+def guardrail_agents(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """Agentes restringidos definidos en el opencode.json del directorio padre."""
+    base = cfg.get("base_projects")
+    if not base:
+        return {}
+    path = Path(str(base)).expanduser() / "opencode.json"
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    agents = data.get("agents") if isinstance(data, dict) else None
+    return agents if isinstance(agents, dict) else {}
+
+
+def build_agent_invocation(spec: Dict[str, Any], prompt: str) -> Tuple[List[str], Optional[str]]:
+    cli = spec.get("cli")
+    if not cli:
+        raise ValueError("El agente no tiene 'cli'")
+    if "\x00" in prompt:
+        raise ValueError("El prompt contiene un byte NUL")
+
+    template = list(spec.get("args_template", []))
+    stdin_prompt = bool(spec.get("stdin_prompt", False))
+    flags: List[str] = []
+
+    if spec.get("model"):
+        flags.extend(["--model", str(spec["model"])])
+    if spec.get("agent"):
+        flags.extend(["--agent", str(spec["agent"])])
+    flags.extend(str(a) for a in spec.get("extra_args", []))
+
+    if stdin_prompt:
+        args = [a for a in template if "{prompt}" not in a] + flags
+        return [cli, *args], prompt
+
+    prompt_index = next((i for i, a in enumerate(template) if "{prompt}" in a), None)
+    if prompt_index is not None:
+        replaced = [str(a).replace("{prompt}", prompt) for a in template]
+        return [cli, *replaced, *flags], None
+
+    return [cli, *template, *flags, prompt], None
+
+
+def parse_agent_output(stdout: str, json_format: bool) -> Tuple[str, Dict[str, Any]]:
+    meta: Dict[str, Any] = {"cost": 0.0, "tokens": {}, "session_id": "", "errors": []}
+    if not json_format:
+        return stdout.strip(), meta
+
+    texts: List[str] = []
+    parsed_any = False
+    for line in stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        parsed_any = True
+        if not isinstance(event, dict):
+            continue
+        if not meta["session_id"] and event.get("sessionID"):
+            meta["session_id"] = event["sessionID"]
+        event_type = event.get("type")
+        part = event.get("part") or {}
+        if event_type == "text" and isinstance(part, dict):
+            text = part.get("text")
+            if text:
+                texts.append(str(text))
+        elif event_type == "step_finish" and isinstance(part, dict):
+            meta["cost"] += float(part.get("cost") or 0)
+            tokens = part.get("tokens") or {}
+            if isinstance(tokens, dict):
+                for key in ("input", "output", "reasoning"):
+                    meta["tokens"][key] = meta["tokens"].get(key, 0) + int(tokens.get(key) or 0)
+                cache = tokens.get("cache") or {}
+                if isinstance(cache, dict):
+                    for key in ("read", "write"):
+                        meta["tokens"][f"cache_{key}"] = meta["tokens"].get(f"cache_{key}", 0) + int(cache.get(key) or 0)
+        elif event_type == "error":
+            meta["errors"].append(str(event.get("error") or event))
+
+    if texts:
+        return "\n".join(texts).strip(), meta
+    if parsed_any:
+        return "", meta
+    return stdout.strip(), meta
+
+
+def invoke_agent(spec: Dict[str, Any], prompt: str, repo: Path,
+                 cfg: Dict[str, Any]) -> AgentResult:
+    cli = spec.get("cli", "")
+    if not shutil.which(cli):
+        return AgentResult(ok=False, error=f"CLI no instalado o no encontrado en PATH: {cli}")
+
+    try:
+        cmd, stdin_text = build_agent_invocation(spec, prompt)
+    except ValueError as exc:
+        return AgentResult(ok=False, error=str(exc))
+
+    res = run_process(
+        cmd, repo, input_text=stdin_text,
+        timeout=int(spec.get("timeout", cfg.get("command_timeout", 300))),
+    )
+    json_format = "--format" in cmd and "json" in cmd
+    text, meta = parse_agent_output(res.stdout, json_format)
+    if not res.ok:
+        error = res.stderr.strip() or res.stdout.strip() or f"El CLI terminó con código {res.returncode}"
+        if meta.get("errors"):
+            error = (error + "\n" + "\n".join(meta["errors"])).strip()
+        return AgentResult(
+            ok=False, text=text, error=truncate(error, 4000), duration_s=res.duration_s,
+            cost=meta.get("cost", 0.0), tokens=meta.get("tokens", {}),
+            session_id=meta.get("session_id", ""), raw=truncate(res.stdout, 8000), command=cmd,
+        )
+    return AgentResult(
+        ok=True, text=text, duration_s=res.duration_s, cost=meta.get("cost", 0.0),
+        tokens=meta.get("tokens", {}), session_id=meta.get("session_id", ""),
+        raw=truncate(res.stdout, 8000), command=cmd,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Memoria en Obsidian
+# ---------------------------------------------------------------------------
+
+INSTINCT_RE = re.compile(
+    r"^- \[confianza:\s*(\d+)\](?: \[visto:\s*(\d+)\])?(?: \[([^\]]+)\])? (.+?)"
+    r"(?:\s*\*\(actualizado: [^)]+\)\*)?$"
+)
+
+
+def parse_instinct_line(line: str) -> Optional[Dict[str, Any]]:
+    match = INSTINCT_RE.match(line.strip())
+    if not match:
+        return None
+    return {
+        "score": int(match.group(1)),
+        "seen": int(match.group(2) or 1),
+        "scope": match.group(3) or "",
+        "rule": match.group(4).strip(),
+    }
+
+
+def format_instinct(score: int, seen: int, rule: str, scope: str = "") -> str:
+    tag = f" [{scope}]" if scope else ""
+    return f"- [confianza: {score}] [visto: {seen}]{tag} {rule} *(actualizado: {today()})*"
+
+
+@dataclass
+class Context:
+    rules: str
+    skill: str
+    instincts: str
+    meta: str
+    meta_source: str
+    high_risk: bool
+
+
+class Memory:
+    def __init__(self, root: Path, repo: str, cfg: Dict[str, Any]):
+        self.root = Path(root)
+        self.repo = repo
+        self.cfg = cfg
+        self.memoria = self.root / "Memoria"
+        self.proyecto = self.root / "Proyectos" / repo
+        self.skills = self.root / "Skills"
+
+    def ensure(self) -> None:
+        for path in (self.memoria, self.proyecto, self.skills):
+            path.mkdir(parents=True, exist_ok=True)
+
+    def read_context(self, skill_name: str, meta_override: Optional[Path] = None) -> Context:
+        global_rules = read_text(self.memoria / "reglas-codigo.md")
+        repo_rules = read_text(self.proyecto / "reglas-codigo.md")
+        rules = "\n\n".join(part for part in (global_rules, repo_rules) if part).strip()
+
+        repo_skill = read_text(self.proyecto / "Skills" / f"{skill_name}.md")
+        skill = repo_skill or read_text(self.skills / f"{skill_name}.md")
+
+        instincts = self._read_instincts()
+
+        meta_path = meta_override or self.proyecto / "meta-actual.md"
+        if not meta_path.exists():
+            meta_path = self.root / "Proyectos" / "meta-actual.md"
+        meta = read_text(meta_path)
+        high_risk = any(
+            keyword.lower() in meta.lower()
+            for keyword in self.cfg.get("high_risk_keywords", [])
+        )
+        return Context(
+            rules=rules, skill=skill, instincts=instincts, meta=meta,
+            meta_source=str(meta_path), high_risk=high_risk,
+        )
+
+    def _read_instincts(self) -> str:
+        blocks: List[str] = []
+        global_path = self.memoria / "instintos.md"
+        if global_path.exists():
+            lines = []
+            for line in global_path.read_text(encoding="utf-8").splitlines():
+                parsed = parse_instinct_line(line)
+                if not parsed:
+                    if line.startswith("#"):
+                        lines.append(line)
+                    continue
+                if parsed["scope"] and parsed["scope"] != self.repo:
+                    continue
+                lines.append(line)
+            if lines:
+                blocks.append("\n".join(lines))
+
+        project_path = self.proyecto / "instintos.md"
+        if project_path.exists():
+            blocks.append(project_path.read_text(encoding="utf-8").strip())
+        return "\n\n".join(blocks).strip()
+
+    def _upsert(self, path: Path, rule: str, delta: int, scope_tag: str = "",
+                create_score: Optional[int] = None) -> Dict[str, Any]:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+        if not lines:
+            lines = ["# Instintos Aprendidos", ""]
+
+        target = rule.strip()
+        updated = False
+        result: Dict[str, Any] = {"score": 0, "seen": 0, "rule": target}
+        new_lines: List[str] = []
+        for line in lines:
+            parsed = parse_instinct_line(line)
+            if parsed and parsed["rule"].strip().lower() == target.lower():
+                score = max(1, min(10, parsed["score"] + delta))
+                seen = parsed["seen"] + 1
+                new_lines.append(format_instinct(score, seen, parsed["rule"], parsed["scope"]))
+                result.update({"score": score, "seen": seen})
+                updated = True
+            else:
+                new_lines.append(line)
+
+        if not updated:
+            score = create_score if create_score is not None else max(1, min(10, 3 + delta))
+            seen = 1
+            new_lines.append(format_instinct(score, seen, target, scope_tag))
+            result.update({"score": score, "seen": seen})
+
+        write_text(path, "\n".join(new_lines).rstrip() + "\n")
+        return result
+
+    def record_instinct(self, rule: str, delta: int = 1, scope: str = "project") -> Dict[str, Any]:
+        if scope == "global":
+            result = self._upsert(self.memoria / "instintos.md", rule, delta, scope_tag="")
+        else:
+            result = self._upsert(self.proyecto / "instintos.md", rule, delta, scope_tag="")
+            if result["score"] >= 8 and result["seen"] >= 3:
+                # Se promociona con etiqueta de repo para no contaminar otros proyectos.
+                self._upsert(self.memoria / "instintos.md", rule, 0,
+                             scope_tag=self.repo, create_score=result["score"])
+        return result
+
+    def append_regression(self, summary: str) -> None:
+        path = self.memoria / "regresiones.md"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if not path.exists():
+            write_text(path, "# Registro de Regresiones\n")
+        stamp = dt.datetime.now().strftime("%Y-%m-%d %H:%M")
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(f"\n- **{stamp} [{self.repo}]:** {summary.strip()}\n")
+
+
+# ---------------------------------------------------------------------------
+# Veredicto de revisión
+# ---------------------------------------------------------------------------
+
+@dataclass
+class Verdict:
+    approved: bool
+    summary: str
+    findings: List[Dict[str, Any]]
+    raw: str
+    parsed: bool
+
+
+def extract_json_objects(text: str) -> Iterable[Dict[str, Any]]:
+    decoder = json.JSONDecoder()
+    index = 0
+    while True:
+        start = text.find("{", index)
+        if start < 0:
+            return
+        try:
+            obj, end = decoder.raw_decode(text[start:])
+        except json.JSONDecodeError:
+            index = start + 1
+            continue
+        if isinstance(obj, dict):
+            yield obj
+        index = start + max(end, 1)
+
+
+def parse_verdict(text: str) -> Verdict:
+    for obj in extract_json_objects(text):
+        if "verdict" in obj or "approved" in obj:
+            raw_verdict = str(obj.get("verdict", "")).upper()
+            approved = obj.get("approved") is True or raw_verdict in {
+                "APPROVED", "APROBADO", "PASS", "OK", "LGTM",
+            }
+            findings = obj.get("findings") or []
+            if not isinstance(findings, list):
+                findings = [{"issue": str(findings)}]
+            return Verdict(
+                approved=approved,
+                summary=str(obj.get("summary", ""))[:1000],
+                findings=[f for f in findings if isinstance(f, dict)],
+                raw=text,
+                parsed=True,
+            )
+
+    upper = text.upper()
+    negative = ("NO APROBADO", "CAMBIOS REQUERIDOS", "CHANGES_REQUESTED",
+                "CHANGES REQUESTED", "RECHAZADO", "REJECTED", "FAIL")
+    approved = ("APROBADO" in upper or "APPROVED" in upper) and not any(n in upper for n in negative)
+    return Verdict(
+        approved=approved,
+        summary=text.strip()[:1000],
+        findings=[],
+        raw=text,
+        parsed=False,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Verificación
+# ---------------------------------------------------------------------------
+
+def run_verification(repo: Path, commands: List[List[str]], timeout: int,
+                     check_whitespace: bool = True) -> Tuple[bool, List[Dict[str, Any]]]:
+    results: List[Dict[str, Any]] = []
+    all_ok = True
+
+    if check_whitespace and is_git_repo(repo):
+        ok, output = git_diff_check(repo)
+        results.append({
+            "command": ["git", "diff", "--check"], "ok": ok,
+            "output": truncate(output, 4000), "duration_s": 0.0,
+        })
+        if not ok:
+            all_ok = False
+
+    for command in commands:
+        res = run_process(command, repo, timeout=timeout)
+        combined = (res.stdout + "\n" + res.stderr).strip()
+        results.append({
+            "command": command,
+            "ok": res.ok,
+            "output": truncate(combined, 8000),
+            "duration_s": res.duration_s,
+            "timed_out": res.timed_out,
+        })
+        if not res.ok:
+            all_ok = False
+
+    return all_ok, results
+
+
+# ---------------------------------------------------------------------------
+# Harness
+# ---------------------------------------------------------------------------
+
+class Harness:
+    def __init__(self, cfg: Dict[str, Any], args: argparse.Namespace):
+        self.cfg = cfg
+        self.args = args
+        self.base = Path(cfg["base_projects"]).resolve()
+        self.obsidian = Path(cfg["obsidian_harness_dir"]).resolve()
+        explicit_path = getattr(args, "repo_path", None)
+        if explicit_path:
+            path = Path(explicit_path).expanduser()
+            if not path.is_dir():
+                raise SystemExit(f"❌ No existe la ruta del repositorio: {path}")
+            self.repo_path = path.resolve()
+            self.repo_name = getattr(args, "repo_name", None) or default_repo_name(self.repo_path)
+        else:
+            self.repo_name = args.repo
+            self.repo_path = resolve_repo_path(self.base, args.repo)
+        self.original_repo_path = self.repo_path
+        self.preset_name = args.preset or cfg.get("default_preset", "eco")
+        self.agents = resolve_preset(cfg, self.preset_name)
+        self.profiles = cfg.get("model_profiles", {})
+        self.mode = args.mode or cfg.get("default_mode", "standard")
+        self.memory = Memory(self.obsidian, self.repo_name, cfg)
+        self.context: Optional[Context] = None
+        self.verify_commands = verify_commands_for(cfg, self.repo_name, args.verify_cmd)
+        self.baseline_snapshot: Optional[Dict[str, bytes]] = None
+        self.lock_handle = None
+        self.saved = False
+        self.agent_cache: Dict[str, List[str]] = {}
+        self.run_id = self._new_run_id()
+        self.trace: Dict[str, Any] = {
+            "version": 2,
+            "run_id": self.run_id,
+            "started_at": now_iso(),
+            "repo": self.repo_name,
+            "repo_path": str(self.repo_path),
+            "skill": args.skill,
+            "preset": self.preset_name,
+            "mode": self.mode,
+            "steps": [],
+            "security": [],
+            "verdict": None,
+            "verification": None,
+            "outcome": "started",
+            "errors": [],
+            "environment": detect_environment(),
+        }
+
+    def _new_run_id(self) -> str:
+        stamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+        return f"{stamp}_{self.repo_name}_{uuid.uuid4().hex[:6]}"
+
+    def log(self, message: str) -> None:
+        stream = sys.stderr if self.args.json else sys.stdout
+        print(message, file=stream, flush=True)
+
+    # -- preflight ---------------------------------------------------------
+
+    def acquire_lock(self) -> None:
+        RUNS_DIR.mkdir(parents=True, exist_ok=True)
+        try:
+            import fcntl
+        except ImportError:
+            return
+        self.lock_handle = LOCK_PATH.open("w")
+        try:
+            fcntl.flock(self.lock_handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SystemExit("❌ Ya hay otra ejecución del harness en curso (lock activo).")
+
+    def preflight(self) -> None:
+        if not self.repo_path.exists():
+            raise SystemExit(f"❌ No existe el repositorio: {self.repo_path}")
+
+        if self.repo_path == HARNESS_DIR:
+            if not ask_human_approval(
+                "El objetivo es el propio harness (automejora recursiva). "
+                "Revisa el diff antes de continuar.",
+                assume_yes=self.args.yes,
+            ):
+                raise SystemExit("Cancelado por el usuario.")
+
+        if not self.verify_commands:
+            raise SystemExit(
+                f"❌ No hay comandos de verificación para '{self.repo_name}'. "
+                f"Añádelos en config.json (repos.{self.repo_name}.verify_commands) "
+                "o pasa --verify-cmd."
+            )
+
+        needed_roles = ["builder"]
+        if self.mode != "quick":
+            needed_roles.append("planner")
+            if not self.args.skip_review:
+                needed_roles.append("reviewer")
+        for role in needed_roles:
+            spec = self.agents.get(role)
+            if not spec:
+                raise SystemExit(f"❌ El preset '{self.preset_name}' no define '{role}'")
+            cli = spec.get("cli", "")
+            if not shutil.which(cli):
+                raise SystemExit(f"❌ CLI no instalado para {role}: '{cli}'. Instálalo o cambia el preset.")
+
+        self._resolve_agent_names(needed_roles)
+
+        if is_git_repo(self.repo_path):
+            branch = git_branch(self.repo_path)
+            self.trace["git"] = {"branch": branch, "head": git_head(self.repo_path)}
+            if branch in {"main", "master"}:
+                if not ask_human_approval(
+                    f"Estás trabajando directamente sobre '{branch}' en {self.repo_name}.",
+                    assume_yes=self.args.yes,
+                ):
+                    raise SystemExit("❌ Cambia a una rama de trabajo antes de ejecutar.")
+
+            if self.args.worktree:
+                self._create_worktree()
+
+            dirty = git_status(self.repo_path)
+            if dirty and not self.args.allow_dirty:
+                if not ask_human_approval(
+                    f"El repositorio tiene cambios sin commit:\n{dirty[:1500]}",
+                    assume_yes=self.args.yes,
+                ):
+                    raise SystemExit("❌ Árbol de trabajo sucio. Haz commit/stash o usa --allow-dirty.")
+            self.trace["git"]["dirty_before"] = bool(dirty)
+        else:
+            self.log("⚠️  El repositorio no es git: el diff se calcula por snapshot y no hay rollback por git.")
+            self.trace["git"] = {"is_repo": False}
+
+        if self.args.worktree and not is_git_repo(self.repo_path):
+            raise SystemExit("❌ --worktree requiere un repositorio git.")
+
+        self.acquire_lock()
+        self.memory.ensure()
+        self.context = self.memory.read_context(self.args.skill, self.args.meta)
+        if not self.context.meta:
+            raise SystemExit(
+                f"❌ No hay meta. Crea {self.memory.proyecto / 'meta-actual.md'} "
+                f"o {self.obsidian / 'Proyectos' / 'meta-actual.md'}."
+            )
+        self.trace["meta_source"] = self.context.meta_source
+        self.trace["high_risk"] = self.context.high_risk
+
+        if not is_git_repo(self.repo_path):
+            self.baseline_snapshot = snapshot_tree(self.repo_path, self.cfg)
+        self.trace["baseline_diff"] = self.current_diff().hash
+
+    def _resolve_agent_names(self, roles: Optional[List[str]] = None) -> None:
+        for role in roles or ["builder", "planner", "reviewer"]:
+            spec = self.agents.get(role)
+            if not spec:
+                continue
+            requested = spec.get("agent")
+            if not requested:
+                continue
+            fallback = "build" if role == "builder" else "plan"
+            resolved = resolve_agent_name(self.repo_path, requested, fallback, self.agent_cache)
+            if resolved != requested:
+                self.log(f"⚠️  Agente '{requested}' no disponible en OpenCode; usando '{fallback}'.")
+            spec["agent"] = resolved
+
+    def _create_worktree(self) -> None:
+        requested = getattr(self.args, "worktree_backend", None) or "auto"
+        orca_available = in_orca() and bool(orca_command())
+        backend = select_worktree_backend(requested, orca_available)
+        if requested == "orca" and not orca_available:
+            raise SystemExit(
+                "❌ --worktree-backend orca requiere ejecutarse dentro de Orca "
+                "y tener el CLI 'orca' disponible."
+            )
+        if backend == "orca":
+            if self._create_orca_worktree(strict=(requested == "orca")):
+                return
+            self.log("⚠️  Orca no pudo crear el worktree; usando git.")
+        self._create_git_worktree()
+
+    def _create_git_worktree(self) -> None:
+        name = self.args.worktree
+        branch = f"harness/{self.repo_name}-{name}"
+        path = self.base / ".worktrees" / f"{self.repo_name}-{name}"
+        if path.exists():
+            raise SystemExit(f"❌ Ya existe el worktree: {path}")
+        res = run_process(
+            ["git", "worktree", "add", "-b", branch, str(path), "HEAD"],
+            self.repo_path, timeout=120,
+        )
+        if not res.ok:
+            raise SystemExit(f"❌ No se pudo crear el worktree: {res.stderr or res.stdout}")
+        self.repo_path = path
+        self.trace["worktree"] = {"path": str(path), "branch": branch, "backend": "git"}
+        self.log(f"🌿 Worktree git: {path} (rama {branch})")
+
+    def _create_orca_worktree(self, strict: bool = False) -> bool:
+        """Crea el worktree con Orca para que aparezca en el ADE.
+
+        Devuelve False si no se pudo y se permite el fallback a git.
+        """
+        name = self.args.worktree
+        branch = f"harness/{self.repo_name}-{name}"
+        cmd = [
+            orca_command() or "orca", "worktree", "create",
+            "--name", name,
+            "--repo", f"path:{self.repo_path}",
+            "--branch", branch,
+            "--no-parent",
+            "--setup", "skip",
+            "--json",
+        ]
+        head = git_head(self.repo_path)
+        if head:
+            cmd.extend(["--base-branch", head])
+        res = run_process(cmd, self.repo_path, timeout=180)
+        payload: Dict[str, Any] = {}
+        try:
+            payload = json.loads(res.stdout) if res.stdout.strip() else {}
+        except json.JSONDecodeError:
+            payload = {}
+        error = ""
+        if isinstance(payload, dict) and payload.get("error"):
+            error = str(payload["error"].get("message") or payload["error"])
+        if not res.ok or not (isinstance(payload, dict) and payload.get("ok")):
+            if error == "repo_not_found":
+                error = "el repo no está registrado como proyecto en Orca"
+            detail = error or res.stderr.strip() or res.stdout.strip() or "sin detalle"
+            reason = f"Orca no pudo crear el worktree: {detail}"
+            if strict:
+                raise SystemExit(f"❌ {reason}. Prueba --worktree-backend git.")
+            self.log(f"⚠️  {reason}")
+            return False
+
+        worktree = (payload.get("result") or {}).get("worktree") or {}
+        path = worktree.get("path")
+        if not path:
+            reason = "Orca no devolvió la ruta del worktree."
+            if strict:
+                raise SystemExit(f"❌ {reason}")
+            self.log(f"⚠️  {reason}")
+            return False
+        new_path = Path(path).expanduser().resolve()
+        if new_path == self.repo_path.resolve():
+            reason = (
+                "Orca no creó un checkout distinto (el repo no es git o ya "
+                "es ese workspace)."
+            )
+            if strict:
+                raise SystemExit(f"❌ {reason} Usa --worktree-backend git.")
+            self.log(f"⚠️  {reason}")
+            return False
+
+        self.repo_path = new_path
+        self.trace["worktree"] = {
+            "path": str(new_path),
+            "branch": branch,
+            "backend": "orca",
+            "id": worktree.get("id"),
+        }
+        self.log(f"🌿 Worktree Orca: {new_path} (rama {branch})")
+        return True
+
+    # -- diff / llamadas ---------------------------------------------------
+
+    def current_diff(self) -> DiffSnapshot:
+        return collect_diff(self.repo_path, self.cfg, self.baseline_snapshot)
+
+    def call(self, role: str, prompt: str, phase: str, require_text: bool = True) -> AgentResult:
+        spec = self.agents[role]
+        read_only = bool(spec.get("read_only", role in {"planner", "reviewer"}))
+        before = self.current_diff().hash
+        self.log(f"… {phase}: {role} ({spec.get('cli')} / {spec.get('agent') or 'default'})")
+
+        if self.args.dry_run:
+            self.log(f"[dry-run] prompt de {phase}: {len(prompt)} caracteres")
+            self.log(f"[dry-run] comando: {' '.join(build_agent_invocation(spec, '<prompt>')[0])}")
+            return AgentResult(ok=True, text="[dry-run]", duration_s=0.0)
+
+        res = invoke_agent(spec, prompt, self.repo_path, self.cfg)
+        after = self.current_diff().hash
+        if read_only and before != after:
+            res.ok = False
+            res.error = "El agente de solo lectura modificó el repositorio; ejecución abortada."
+        if require_text and res.ok and not res.text.strip():
+            res.ok = False
+            res.error = "El agente no devolvió texto útil."
+
+        self.trace["steps"].append({
+            "phase": phase,
+            "role": role,
+            "cli": spec.get("cli"),
+            "agent": spec.get("agent"),
+            "model": spec.get("model"),
+            "ok": res.ok,
+            "duration_s": res.duration_s,
+            "cost": res.cost,
+            "tokens": res.tokens,
+            "session_id": res.session_id,
+            "output": truncate(redact(res.text), 3000),
+            "error": truncate(redact(res.error), 2000),
+            "diff_hash_before": before,
+            "diff_hash_after": after,
+        })
+        return res
+
+    # -- prompts -----------------------------------------------------------
+
+    def _preamble(self) -> str:
+        blocked = ", ".join(self.cfg.get("blocked_patterns", [])) or "(ninguno)"
+        return (
+            "REGLAS DE SEGURIDAD DEL HARNESS:\n"
+            f"- No ejecutes comandos destructivos ni prohibidos: {blocked}.\n"
+            "- No hagas git push, git reset --hard ni commits.\n"
+            "- No leas ni escribas .env, claves privadas ni credenciales.\n"
+            "- Trabaja únicamente dentro del repositorio indicado.\n"
+            "- No desactives tests ni añadas skip/only para forzar un verde."
+        )
+
+    def _context_block(self) -> str:
+        ctx = self.context
+        assert ctx is not None
+        return (
+            f"{self._preamble()}\n\n"
+            f"REGLAS DE CÓDIGO:\n{ctx.rules or '(sin reglas)'}\n\n"
+            f"SKILL ACTIVA ({self.args.skill}):\n{ctx.skill or '(sin skill)'}\n\n"
+            f"INSTINTOS APRENDIDOS:\n{ctx.instincts or '(sin instintos todavía)'}\n\n"
+            f"META ACTUAL (fuente: {ctx.meta_source}):\n{ctx.meta}"
+        )
+
+    def _profile_block(self, role: str) -> str:
+        spec = self.agents[role]
+        hint = self.profiles.get(spec.get("model_profile", ""), "")
+        return f"\n\nINSTRUCCIÓN DE PERFIL:\n{hint}" if hint else ""
+
+    def plan_prompt(self) -> str:
+        return (
+            f"{self._context_block()}\n\n"
+            "FASE 1 — PLANIFICACIÓN (SOLO LECTURA). No modifiques archivos.\n"
+            "Devuelve un plan concreto y breve con:\n"
+            "1) archivos a tocar; 2) enfoque técnico; 3) casos borde; "
+            "4) cómo verificar; 5) riesgos.\n"
+            "No inventes requisitos fuera de la meta. Máximo 15 líneas."
+            f"{self._profile_block('planner')}"
+        )
+
+    def build_prompt(self, plan: str) -> str:
+        return (
+            f"{self._context_block()}\n\n"
+            f"PLAN APROBADO:\n{plan}\n\n"
+            "FASE 2 — IMPLEMENTACIÓN.\n"
+            "Implementa la meta de forma limpia, modular y acotada al plan. "
+            "Añade o actualiza tests para el camino feliz y los errores esperados. "
+            "Ejecuta la verificación local que puedas. No hagas commits ni push."
+            f"{self._profile_block('builder')}"
+        )
+
+    def review_prompt(self, plan: str, diff: DiffSnapshot) -> str:
+        return (
+            f"{self._context_block()}\n\n"
+            f"PLAN PROPUESTO:\n{plan or '(modo quick: sin plan)'}\n\n"
+            f"ESTADO GIT:\n{diff.status or '(sin estado)'}\n\n"
+            f"CAMBIO EXACTO A REVISAR:\n{diff.text or '(diff vacío)'}\n\n"
+            "FASE 3 — REVISIÓN CRUZADA (SOLO LECTURA).\n"
+            "Revisa el diff exacto contra la meta. Busca bugs reales, casos borde, "
+            "seguridad, tests ausentes o debilitados y código sucio.\n"
+            "Devuelve SOLO un objeto JSON con este esquema:\n"
+            '{"verdict":"APPROVED"|"CHANGES_REQUESTED","summary":"...",'
+            '"findings":[{"severity":"high|medium|low","file":"...","issue":"...","fix":"..."}]}\n'
+            "Si hay dudas, usa CHANGES_REQUESTED."
+            f"{self._profile_block('reviewer')}"
+        )
+
+    def refine_prompt(self, verdict: Verdict) -> str:
+        findings = json.dumps(verdict.findings, ensure_ascii=False, indent=2)
+        return (
+            f"{self._context_block()}\n\n"
+            "FASE 3b — CORRECCIÓN DE HALLAZGOS.\n"
+            "Corrige únicamente estos hallazgos del revisor, sin ampliar el alcance:\n"
+            f"{findings or verdict.summary}\n\n"
+            "Vuelve a ejecutar la verificación local que puedas. No hagas commits ni push."
+            f"{self._profile_block('builder')}"
+        )
+
+    def fix_prompt(self, logs: str, findings: List[Dict[str, Any]]) -> str:
+        return (
+            f"{self._context_block()}\n\n"
+            "FASE 4b — CORRECCIÓN DE VERIFICACIÓN.\n"
+            "La verificación automática falló. Corrige la causa raíz sin desactivar "
+            "tests ni romper reglas.\n\n"
+            f"HALLAZGOS DE SEGURIDAD/CALIDAD:\n"
+            f"{json.dumps(findings, ensure_ascii=False, indent=2) if findings else '(ninguno)'}\n\n"
+            f"SALIDA DE VERIFICACIÓN:\n{truncate(logs, 6000)}"
+            f"{self._profile_block('builder')}"
+        )
+
+    # -- bucles ------------------------------------------------------------
+
+    def review_loop(self, plan: str) -> Verdict:
+        rounds = int(self.cfg.get("max_review_rounds", 1))
+        verdict = Verdict(False, "sin revisión", [], "", False)
+        for index in range(rounds + 1):
+            diff = self.current_diff()
+            if not diff.text.strip():
+                self.fail("failed_review", "El diff está vacío: no hay nada que revisar.", code=2)
+            res = self.call("reviewer", self.review_prompt(plan, diff), f"review_{index + 1}")
+            if not res.ok:
+                self.fail("failed_review", f"El revisor falló: {res.error}", code=2)
+            verdict = parse_verdict(res.text)
+            self.trace["verdict"] = {
+                "approved": verdict.approved,
+                "parsed": verdict.parsed,
+                "summary": truncate(redact(verdict.summary), 2000),
+                "findings": redact_obj(verdict.findings),
+                "round": index + 1,
+            }
+            if verdict.approved:
+                return verdict
+            self.log(f"🔁 El revisor pidió cambios (ronda {index + 1}).")
+            if index < rounds:
+                fix = self.call("builder", self.refine_prompt(verdict), f"refine_{index + 1}")
+                if not fix.ok:
+                    self.fail("failed_refine", f"La corrección falló: {fix.error}", code=2)
+        return verdict
+
+    def verify_loop(self) -> bool:
+        retries = int(self.cfg.get("max_verify_retries", 2))
+        timeout = int(self.cfg.get("command_timeout", 300))
+        repo_cfg = self.cfg.get("repos", {}).get(self.repo_name, {})
+        eval_commands = [shlex.split(c) if isinstance(c, str) else list(c)
+                         for c in repo_cfg.get("eval_commands", [])]
+        all_commands = self.verify_commands + eval_commands
+
+        last_logs = ""
+        for attempt in range(retries + 1):
+            self.log(f"🧪 Verificación (intento {attempt + 1}/{retries + 1})…")
+            ok, results = run_verification(self.repo_path, all_commands, timeout)
+            diff = self.current_diff()
+            findings = scan_diff(diff.text, self.cfg, diff.files, repo_cfg)
+            blocking = blocking_findings(findings, self.cfg)
+            if blocking:
+                ok = False
+            if not isinstance(self.trace.get("verification"), dict):
+                self.trace["verification"] = {"attempts": []}
+            self.trace["verification"].setdefault("attempts", []).append({
+                "attempt": attempt + 1,
+                "ok": ok,
+                "results": redact_obj(results),
+                "findings": redact_obj(findings),
+            })
+            self.trace["security"] = redact_obj(findings)
+
+            logs = "\n\n".join(
+                f"$ {' '.join(item['command'])}\n{item['output']}" for item in results
+            )
+            if findings:
+                logs += "\n\nHALLAZGOS:\n" + json.dumps(findings, ensure_ascii=False, indent=2)
+            last_logs = logs
+
+            if ok:
+                self.trace["verification"]["ok"] = True
+                return True
+
+            if attempt < retries:
+                fix = self.call("builder", self.fix_prompt(logs, findings), f"fix_{attempt + 1}")
+                if not fix.ok:
+                    self.trace["errors"].append(f"fix_{attempt + 1}: {fix.error}")
+                    break
+
+        self.trace["verification"] = self.trace.get("verification") or {}
+        self.trace["verification"]["ok"] = False
+        self.trace["verification"]["last_logs"] = truncate(redact(last_logs), 8000)
+        return False
+
+    # -- resultado ---------------------------------------------------------
+
+    def record_success(self, verdict: Optional[Verdict]) -> None:
+        self.memory.record_instinct(
+            f"El flujo '{self.args.skill}' con preset '{self.preset_name}' "
+            "pasó revisión y verificación.", delta=1, scope="project",
+        )
+        if verdict:
+            for finding in verdict.findings:
+                issue = str(finding.get("issue", "")).strip()
+                if issue:
+                    self.memory.record_instinct(
+                        f"En '{self.args.skill}', revisar antes de cerrar: {truncate(issue, 140)}",
+                        delta=1, scope="project",
+                    )
+        self.trace["outcome"] = "success"
+        self.finish(code=0)
+
+    def fail(self, outcome: str, message: str, code: int = 1) -> None:
+        self.trace["outcome"] = outcome
+        self.trace["errors"].append(truncate(message, 2000))
+        self.memory.append_regression(f"{outcome}: {truncate(message, 500)}")
+        self.memory.record_instinct(
+            f"Revisar precondiciones antes de cerrar tareas '{self.args.skill}'.",
+            delta=-1, scope="project",
+        )
+        self.finish(code=code, error=message)
+
+    def finish(self, code: int, error: str = "") -> None:
+        self.trace["finished_at"] = now_iso()
+        try:
+            started = dt.datetime.fromisoformat(self.trace["started_at"])
+            finished = dt.datetime.fromisoformat(self.trace["finished_at"])
+            self.trace["duration_s"] = round((finished - started).total_seconds(), 2)
+        except ValueError:
+            self.trace["duration_s"] = None
+
+        diff = self.current_diff()
+        self.trace["final_diff"] = {
+            "hash": diff.hash,
+            "files": diff.files,
+            "chars": len(diff.text),
+        }
+        self.save_trace(diff)
+
+        summary = {
+            "run_id": self.run_id,
+            "repo": self.repo_name,
+            "preset": self.preset_name,
+            "mode": self.mode,
+            "outcome": self.trace["outcome"],
+            "verified": bool((self.trace.get("verification") or {}).get("ok")),
+            "approved": bool((self.trace.get("verdict") or {}).get("approved")),
+            "trace": str(RUNS_DIR / f"{self.run_id}.json"),
+            "worktree": (self.trace.get("worktree") or {}).get("path"),
+            "error": error,
+        }
+        if self.args.json:
+            print(json.dumps(summary, ensure_ascii=False, indent=2))
+        elif code == 0 and self.trace["outcome"] != "dry_run":
+            self.log("\n✅ TAREA COMPLETADA Y VERIFICADA.")
+            self.log(f"   Traza: {summary['trace']}")
+            if summary["worktree"]:
+                self.log(f"   Worktree: {summary['worktree']}")
+            self.log("   Revisa el diff y haz commit/push manualmente cuando quieras.")
+        elif code == 0:
+            self.log(f"\n🔎 Dry-run completado. Traza: {summary['trace']}")
+        else:
+            self.log(f"\n❌ Ejecución terminada sin éxito ({self.trace['outcome']}).")
+            self.log(f"   Traza: {summary['trace']}")
+            if error:
+                self.log(f"   Motivo: {truncate(error, 1500)}")
+        self.release_lock()
+        raise SystemExit(code)
+
+    def release_lock(self) -> None:
+        if self.lock_handle is None:
+            return
+        try:
+            self.lock_handle.close()
+        except OSError:
+            pass
+        self.lock_handle = None
+
+    def save_trace(self, diff: DiffSnapshot) -> None:
+        if self.saved:
+            return
+        self.saved = True
+        RUNS_DIR.mkdir(parents=True, exist_ok=True)
+        trace = redact_obj(self.trace) if self.cfg.get("trace_redaction", True) else self.trace
+        trace_path = RUNS_DIR / f"{self.run_id}.json"
+        write_text(trace_path, json.dumps(trace, ensure_ascii=False, indent=2))
+
+        diff_text = redact(diff.text) if self.cfg.get("trace_redaction", True) else diff.text
+        write_text(RUNS_DIR / f"{self.run_id}.diff", diff_text)
+
+        index_line = {
+            "run_id": self.run_id,
+            "finished_at": self.trace.get("finished_at"),
+            "repo": self.repo_name,
+            "skill": self.args.skill,
+            "preset": self.preset_name,
+            "mode": self.mode,
+            "outcome": self.trace.get("outcome"),
+            "duration_s": self.trace.get("duration_s"),
+            "diff_hash": diff.hash,
+            "files": diff.files,
+        }
+        with (RUNS_DIR / "index.jsonl").open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(index_line, ensure_ascii=False) + "\n")
+
+    # -- flujo principal ---------------------------------------------------
+
+    def run(self) -> None:
+        self.preflight()
+        self.log(
+            f"🧭 {self.repo_name} · preset={self.preset_name} · mode={self.mode} · "
+            f"skill={self.args.skill}"
+        )
+        self.log(f"   Meta: {self.context.meta_source}")
+        if self.context.high_risk:
+            self.log("   ⚠️  La meta contiene palabras de alto riesgo; revisa el diff con especial cuidado.")
+
+        if self.args.dry_run:
+            self.log("🔎 Dry-run: configuración válida; no se invocan agentes ni se modifica nada.")
+            for role in ("builder", "planner", "reviewer"):
+                spec = self.agents.get(role)
+                if not spec:
+                    continue
+                cmd, stdin_text = build_agent_invocation(spec, "<prompt>")
+                via = "stdin" if stdin_text is not None else "argv"
+                self.log(f"   [dry-run] {role}: {' '.join(cmd)} (prompt por {via})")
+            self.trace["outcome"] = "dry_run"
+            self.finish(code=0)
+            return
+
+        plan = ""
+        if self.mode != "quick":
+            res = self.call("planner", self.plan_prompt(), "plan")
+            if not res.ok:
+                self.fail("failed_plan", f"Fallo en planificación: {res.error}", code=1)
+            plan = res.text
+            self.log("   Plan generado.")
+        else:
+            self.log("   Modo quick: se omite la planificación.")
+
+        res = self.call("builder", self.build_prompt(plan), "build", require_text=False)
+        if not res.ok:
+            self.fail("failed_build", f"Fallo en implementación: {res.error}", code=1)
+
+        diff = self.current_diff()
+        if not diff.text.strip():
+            self.fail("failed_build", "El agente no produjo cambios detectables.", code=1)
+        self.log(f"   Diff: {len(diff.files)} archivo(s), {len(diff.text)} caracteres.")
+
+        verdict: Optional[Verdict] = None
+        if self.mode == "quick" or self.args.skip_review:
+            self.log("⚠️  Revisión omitida (quick/--skip-review).")
+        else:
+            verdict = self.review_loop(plan)
+            if not verdict.approved:
+                if self.args.force:
+                    self.log("⚠️  Revisor no aprobó, pero --force permite continuar.")
+                    self.trace["forced"] = True
+                else:
+                    self.fail(
+                        "failed_review",
+                        f"El revisor no aprobó tras {self.cfg.get('max_review_rounds', 1)} ronda(s): "
+                        f"{truncate(verdict.summary, 1200)}",
+                        code=2,
+                    )
+            else:
+                self.log("   Revisión aprobada.")
+
+        if not self.verify_loop():
+            self.fail("failed_verify", "La verificación determinista no pasó.", code=3)
+
+        if self.mode == "deep" and verdict is not None:
+            final_diff = self.current_diff()
+            final = self.call("reviewer", self.review_prompt(plan, final_diff), "final_review")
+            if not final.ok:
+                self.fail("failed_final_review", f"Revisión final falló: {final.error}", code=2)
+            final_verdict = parse_verdict(final.text)
+            self.trace["final_verdict"] = {
+                "approved": final_verdict.approved,
+                "summary": truncate(redact(final_verdict.summary), 2000),
+                "findings": redact_obj(final_verdict.findings),
+            }
+            if not final_verdict.approved and not self.args.force:
+                self.fail("failed_final_review", "La revisión final no aprobó el cambio verificado.", code=2)
+
+        self.record_success(verdict)
+
+
+# ---------------------------------------------------------------------------
+# Auditoría determinista
+# ---------------------------------------------------------------------------
+
+def run_audit(cfg: Dict[str, Any], repo_name: Optional[str] = None,
+              repo_path: Optional[str] = None) -> Dict[str, Any]:
+    checks: List[Dict[str, Any]] = []
+
+    def add(category: str, name: str, ok: bool, detail: str,
+            severity: str = "warn", action: Optional[str] = None) -> None:
+        checks.append({
+            "category": category, "name": name, "ok": bool(ok),
+            "detail": detail, "severity": severity, "action": action,
+        })
+
+    base = Path(cfg.get("base_projects", "")).resolve()
+    obsidian = Path(cfg.get("obsidian_harness_dir", "")).resolve()
+
+    add("Config", "config.json v2", cfg.get("version") == 2,
+        f"version={cfg.get('version')}", "fail", "Migra config.json al esquema v2.")
+    add("Config", "presets base/eco", {"base", "eco"}.issubset(cfg.get("presets", {})),
+        f"presets={sorted(cfg.get('presets', {}))}", "fail", "Define los presets base y eco.")
+    default_preset = cfg.get("default_preset")
+    add("Config", "default_preset existe", default_preset in cfg.get("presets", {}),
+        f"default_preset={default_preset}", "fail", "Apunta default_preset a un preset válido.")
+    add("Config", "base_projects existe", base.is_dir(), str(base), "fail",
+        "Corrige base_projects en config.json.")
+    add("Config", "obsidian_harness_dir existe", obsidian.is_dir(), str(obsidian), "warn",
+        "Ejecuta setup.sh o crea la bóveda de Obsidian.")
+
+    try:
+        preset = resolve_preset(cfg, default_preset or "eco")
+        for role in ("builder", "planner", "reviewer"):
+            cli = preset.get(role, {}).get("cli", "")
+            add("CLIs", f"{role}: {cli}", bool(cli and shutil.which(cli)),
+                "encontrado" if shutil.which(cli) else "no encontrado en PATH", "fail",
+                f"Instala '{cli}' o cambia el preset por defecto.")
+    except SystemExit as exc:
+        add("CLIs", "preset por defecto", False, str(exc), "fail", "Corrige la herencia de presets.")
+
+    target_repo = repo_name
+    if repo_path:
+        target_repo = target_repo or default_repo_name(Path(repo_path).expanduser())
+    if target_repo:
+        target_path = (Path(repo_path).expanduser().resolve() if repo_path
+                       else base / target_repo)
+        add("Repositorio", "existe", target_path.is_dir(), str(target_path), "fail",
+            "Crea el repositorio o revisa el nombre.")
+        add("Repositorio", "es git", is_git_repo(target_path), str(target_path), "warn",
+            "Inicializa git para tener diff, rollback y worktrees.")
+        commands = verify_commands_for(cfg, target_repo)
+        add("Repositorio", "verify_commands", bool(commands),
+            f"{len(commands)} comando(s)", "fail",
+            f"Añade repos.{target_repo}.verify_commands en config.json.")
+        meta = obsidian / "Proyectos" / target_repo / "meta-actual.md"
+        meta_fallback = obsidian / "Proyectos" / "meta-actual.md"
+        add("Memoria", "meta del proyecto", meta.exists() or meta_fallback.exists(),
+            str(meta if meta.exists() else meta_fallback), "fail",
+            f"Crea {meta} con objetivo y criterios de aceptación.")
+        add("Memoria", "reglas del proyecto", (obsidian / "Memoria" / "reglas-codigo.md").exists(),
+            "Memoria/reglas-codigo.md", "warn", "Añade reglas de código globales.")
+        add("Memoria", "instintos", (obsidian / "Memoria" / "instintos.md").exists(),
+            "Memoria/instintos.md", "warn", "Crea Memoria/instintos.md.")
+        add("Memoria", "regresiones", (obsidian / "Memoria" / "regresiones.md").exists(),
+            "Memoria/regresiones.md", "warn", "Crea Memoria/regresiones.md.")
+
+        tests_dir = target_path / "tests"
+        add("Calidad", "tests presentes", tests_dir.is_dir(), str(tests_dir), "warn",
+            "Añade tests automatizados al repositorio.")
+        repo_cfg = cfg.get("repos", {}).get(target_repo, {})
+        add("Calidad", "eval/aceptación", bool(repo_cfg.get("eval_commands")),
+            "eval_commands" if repo_cfg.get("eval_commands") else "no configurado", "warn",
+            "Añade eval_commands o criterios de aceptación verificables.")
+    else:
+        add("Repositorio", "repo de destino", False, "no indicado", "warn",
+            "Ejecuta `harness.py audit <repo>` para auditar un repositorio concreto.")
+
+    add("Seguridad", "patrones bloqueados", bool(cfg.get("blocked_patterns")),
+        f"{len(cfg.get('blocked_patterns', []))} patrón(es)", "fail",
+        "Define blocked_patterns en config.json.")
+    add("Seguridad", "patrones de diff prohibidos", bool(cfg.get("forbidden_diff_patterns")),
+        f"{len(cfg.get('forbidden_diff_patterns', []))} patrón(es)", "fail",
+        "Define forbidden_diff_patterns en config.json.")
+    add("Seguridad", "árbol limpio obligatorio", bool(cfg.get("require_clean_tree", True)),
+        f"require_clean_tree={cfg.get('require_clean_tree')}", "warn",
+        "Activa require_clean_tree para evitar mezclar cambios.")
+    add("Seguridad", "redacción de trazas", bool(cfg.get("trace_redaction", True)),
+        f"trace_redaction={cfg.get('trace_redaction')}", "warn",
+        "Activa trace_redaction para no guardar secretos en runs/.")
+    add("Seguridad", "agentes OpenCode restringidos", bool(guardrail_agents(cfg)),
+        "harness-builder / harness-planner / harness-reviewer",
+        "warn", "Ejecuta setup.sh para crear opencode.json con políticas de denegación.")
+
+    add("Observabilidad", "runs/ existe", RUNS_DIR.is_dir(), str(RUNS_DIR), "warn",
+        "Ejecuta el harness al menos una vez.")
+    index_path = RUNS_DIR / "index.jsonl"
+    add("Observabilidad", "index.jsonl", index_path.exists(), str(index_path), "warn",
+        "El índice se crea con la primera ejecución.")
+    recent = sorted(RUNS_DIR.glob("*.json"))[-5:] if RUNS_DIR.exists() else []
+    add("Observabilidad", "trazas recientes", bool(recent), f"{len(recent)} traza(s)", "warn",
+        "Ejecuta el harness para generar trazas.")
+
+    add("Recuperación", "reintentos de verificación", int(cfg.get("max_verify_retries", 0)) >= 1,
+        f"max_verify_retries={cfg.get('max_verify_retries')}", "warn",
+        "Usa al menos 1 reintento de verificación.")
+    add("Recuperación", "rondas de revisión", int(cfg.get("max_review_rounds", 0)) >= 1,
+        f"max_review_rounds={cfg.get('max_review_rounds')}", "warn",
+        "Permite al menos 1 ronda de corrección tras la revisión.")
+
+    add("Documentación", "README", (HARNESS_DIR / "README.md").exists(), "README.md", "warn",
+        "Añade un README con el flujo de uso.")
+    add("Documentación", "documentación", (HARNESS_DIR / "DOCUMENTACION_HARNESS.md").exists(),
+        "DOCUMENTACION_HARNESS.md", "warn", "Mantén la documentación actualizada.")
+    add("Automejora", "comando audit", True, "disponible", "warn", None)
+    add("Automejora", "comando evolve", True, "disponible", "warn", None)
+
+    total = sum(1 for _ in checks)
+    passed = sum(1 for check in checks if check["ok"])
+    score = round(100 * passed / total, 1) if total else 0.0
+    top_actions = [check["action"] for check in checks if not check["ok"] and check["action"]][:3]
+    failed = [check for check in checks if not check["ok"]]
+
+    return {
+        "score": score,
+        "passed": passed,
+        "total": total,
+        "checks": checks,
+        "failed": failed,
+        "top_actions": top_actions,
+        "repo": repo_name,
+    }
+
+
+def format_audit(audit: Dict[str, Any]) -> str:
+    lines = [f"Harness Audit: {audit['score']}/100 ({audit['passed']}/{audit['total']} checks)"]
+    categories: Dict[str, List[Dict[str, Any]]] = {}
+    for check in audit["checks"]:
+        categories.setdefault(check["category"], []).append(check)
+    for category, checks in categories.items():
+        ok = sum(1 for check in checks if check["ok"])
+        lines.append(f"- {category}: {ok}/{len(checks)}")
+        for check in checks:
+            if not check["ok"]:
+                marker = "FAIL" if check["severity"] == "fail" else "WARN"
+                lines.append(f"    [{marker}] {check['name']}: {check['detail']}")
+    if audit["top_actions"]:
+        lines.append("\nTop 3 acciones:")
+        for index, action in enumerate(audit["top_actions"], 1):
+            lines.append(f"{index}) {action}")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Evolución desde trazas
+# ---------------------------------------------------------------------------
+
+def run_evolve(cfg: Dict[str, Any], apply: bool = False) -> Path:
+    traces: List[Dict[str, Any]] = []
+    for path in sorted(RUNS_DIR.glob("*.json"))[-200:]:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if isinstance(data, dict) and data.get("version") == 2:
+            traces.append(data)
+
+    outcomes: Dict[str, int] = {}
+    for trace in traces:
+        outcome = str(trace.get("outcome", "unknown"))
+        outcomes[outcome] = outcomes.get(outcome, 0) + 1
+    dry_runs = outcomes.get("dry_run", 0)
+    # Los dry-run no son intentos reales: no deben contar como fallos.
+    analyzed = [t for t in traces if str(t.get("outcome", "unknown")) != "dry_run"]
+    total = len(analyzed)
+    skills: Dict[str, Dict[str, int]] = {}
+    presets: Dict[str, Dict[str, int]] = {}
+    failed_phases: Dict[str, int] = {}
+    durations: List[float] = []
+
+    for trace in analyzed:
+        outcome = str(trace.get("outcome", "unknown"))
+        skill = str(trace.get("skill", "?"))
+        preset = str(trace.get("preset", "?"))
+        for bucket, key in ((skills, skill), (presets, preset)):
+            bucket.setdefault(key, {"total": 0, "ok": 0})
+            bucket[key]["total"] += 1
+            if outcome == "success":
+                bucket[key]["ok"] += 1
+        if outcome != "success":
+            for step in trace.get("steps", []):
+                if not step.get("ok"):
+                    phase = str(step.get("phase", "?"))
+                    failed_phases[phase] = failed_phases.get(phase, 0) + 1
+        if isinstance(trace.get("duration_s"), (int, float)):
+            durations.append(float(trace["duration_s"]))
+
+    proposals: List[Dict[str, str]] = []
+    success = outcomes.get("success", 0)
+    if total:
+        rate = round(100 * success / total, 1)
+        if rate < 60:
+            proposals.append({
+                "kind": "quality",
+                "title": "Tasa de éxito baja",
+                "detail": f"Éxito {success}/{total} ({rate}%). Revisa los fallos por fase y refuerza el plan o la verificación.",
+            })
+    for phase, count in sorted(failed_phases.items(), key=lambda item: -item[1])[:3]:
+        proposals.append({
+            "kind": "phase",
+            "title": f"Fase con más fallos: {phase}",
+            "detail": f"{count} fallo(s). Añade una comprobación previa o un skill específico para esa fase.",
+        })
+    for skill, stats in sorted(skills.items(), key=lambda item: item[1]["ok"] / max(item[1]["total"], 1)):
+        if stats["total"] >= 3 and stats["ok"] / stats["total"] < 0.5:
+            proposals.append({
+                "kind": "skill",
+                "title": f"Skill '{skill}' con baja tasa",
+                "detail": f"{stats['ok']}/{stats['total']} éxitos. Revisa sus precondiciones y añade casos borde.",
+            })
+    for preset, stats in sorted(presets.items(), key=lambda item: -(item[1]["ok"] / max(item[1]["total"], 1))):
+        if stats["total"] >= 3:
+            proposals.append({
+                "kind": "preset",
+                "title": f"Preset '{preset}'",
+                "detail": f"{stats['ok']}/{stats['total']} éxitos. Compara coste/calidad con el resto.",
+            })
+    if durations:
+        proposals.append({
+            "kind": "cost",
+            "title": "Duración media",
+            "detail": f"{round(sum(durations) / len(durations), 1)}s por ejecución. Si es alta, prueba el preset eco.",
+        })
+    if not proposals:
+        proposals.append({
+            "kind": "ok",
+            "title": "Sin señales claras",
+            "detail": "No hay suficientes trazas o la tasa de éxito es buena. Sigue ejecutando tareas reales.",
+        })
+
+    lines = [
+        "# Propuestas de evolución del harness",
+        "",
+        f"- Generado: {now_iso()}",
+        f"- Trazas analizadas: {total}" + (
+            f" (+{dry_runs} dry-run excluidas)" if dry_runs else ""
+        ),
+        f"- Resultados: {json.dumps(outcomes, ensure_ascii=False)}",
+        "",
+        "## Propuestas",
+        "",
+    ]
+    for index, proposal in enumerate(proposals, 1):
+        lines.append(f"{index}. **{proposal['title']}** — {proposal['detail']}")
+    lines.append("")
+    lines.append("## Cómo aplicar")
+    lines.append("")
+    lines.append("- Revisa las propuestas y edita `config.json`, `Skills/` o `Memoria/` manualmente.")
+    lines.append("- `harness.py evolve --apply` solo añade instintos de baja confianza; nunca cambia configuración.")
+
+    RUNS_DIR.mkdir(parents=True, exist_ok=True)
+    report = RUNS_DIR / f"evolve-{dt.datetime.now().strftime('%Y%m%d_%H%M%S')}.md"
+    write_text(report, "\n".join(lines) + "\n")
+
+    if apply:
+        memory = Memory(Path(cfg["obsidian_harness_dir"]), "global", cfg)
+        for proposal in proposals:
+            if proposal["kind"] in {"phase", "skill", "quality"}:
+                memory.record_instinct(
+                    f"Automejora: {proposal['title']} — {proposal['detail']}",
+                    delta=0, scope="global",
+                )
+    return report
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Harness doméstico multi-agente con memoria en Obsidian",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Ejemplos:\n"
+            "  python3 harness.py run repo1 --skill feature-nueva --preset eco\n"
+            "  python3 harness.py repo1 --skill bugfix --mode quick\n"
+            "  python3 harness.py audit repo1\n"
+            "  python3 harness.py check\n"
+            "  python3 harness.py evolve --apply\n"
+        ),
+    )
+    sub = parser.add_subparsers(dest="command")
+
+    run = sub.add_parser("run", help="Ejecuta el flujo completo sobre un repositorio")
+    run.add_argument("repo", nargs="?", default=None,
+                     help="Nombre de carpeta dentro de base_projects (o usa --repo-path)")
+    run.add_argument("--repo-path", default=None,
+                     help="Ruta exacta al checkout (p. ej. un worktree de Orca)")
+    run.add_argument("--repo-name", default=None,
+                     help="Nombre lógico para memoria/config cuando uses --repo-path")
+    run.add_argument("--skill", default="feature-nueva", help="Skill en _Harness/Skills/ sin .md")
+    run.add_argument("--preset", default=None, help="Preset de config.json (eco, deep, pi)")
+    run.add_argument("--mode", choices=["quick", "standard", "deep", "auto"], default=None,
+                     help="quick: sin plan/revisión; standard: plan+revisión; deep: revisión final")
+    run.add_argument("--meta", type=Path, default=None, help="Ruta alternativa al archivo de meta")
+    run.add_argument("--model-builder", default=None, help="Sobrescribe el modelo del builder")
+    run.add_argument("--model-reviewer", default=None, help="Sobrescribe el modelo del reviewer")
+    run.add_argument("--agent-builder", default=None, help="Sobrescribe el agente OpenCode del builder")
+    run.add_argument("--agent-reviewer", default=None, help="Sobrescribe el agente OpenCode del reviewer")
+    run.add_argument("--verify-cmd", action="append", default=[], help="Comando de verificación extra")
+    run.add_argument("--allow-dirty", action="store_true", help="Permite trabajar con cambios sin commit")
+    run.add_argument("--skip-review", action="store_true", help="Omite la revisión cruzada")
+    run.add_argument("--force", action="store_true", help="Continúa aunque el revisor no apruebe")
+    run.add_argument("--worktree", default=None, help="Ejecuta en un git worktree aislado con este nombre")
+    run.add_argument("--worktree-backend", choices=["auto", "git", "orca"], default="auto",
+                     help="auto: Orca si estás dentro del ADE y el repo está registrado; si no, git")
+    run.add_argument("--dry-run", action="store_true", help="Valida y muestra prompts sin invocar agentes")
+    run.add_argument("--yes", action="store_true",
+                     help="Aprueba automáticamente los guardrails (main/master, árbol sucio, automejora)")
+    run.add_argument("--json", action="store_true", help="Salida final en JSON")
+
+    audit = sub.add_parser("audit", help="Auditoría determinista del harness/repositorio")
+    audit.add_argument("repo", nargs="?", default=None, help="Repositorio a auditar (opcional)")
+    audit.add_argument("--repo-path", default=None,
+                       help="Ruta exacta al checkout (p. ej. un worktree de Orca)")
+    audit.add_argument("--repo-name", default=None,
+                       help="Nombre lógico cuando uses --repo-path")
+    audit.add_argument("--json", action="store_true", help="Salida JSON")
+
+    sub.add_parser("check", help="Diagnóstico rápido de configuración, CLIs y rutas")
+
+    evolve = sub.add_parser("evolve", help="Analiza trazas y propone mejoras")
+    evolve.add_argument("--apply", action="store_true", help="Añade instintos de baja confianza")
+
+    return parser
+
+
+def apply_overrides(harness: Harness, args: argparse.Namespace) -> None:
+    if args.model_builder:
+        harness.agents["builder"]["model"] = args.model_builder
+        harness.agents["planner"]["model"] = args.model_builder
+    if args.model_reviewer:
+        harness.agents["reviewer"]["model"] = args.model_reviewer
+    if args.agent_builder:
+        harness.agents["builder"]["agent"] = args.agent_builder
+    if args.agent_reviewer:
+        harness.agents["reviewer"]["agent"] = args.agent_reviewer
+        harness.agents["planner"]["agent"] = args.agent_reviewer
+
+
+def main(argv: Optional[List[str]] = None) -> None:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and not argv[0].startswith("-") and argv[0] not in {"run", "audit", "check", "evolve"}:
+        argv.insert(0, "run")
+    elif argv and argv[0].startswith("-") and argv[0] not in {"-h", "--help"}:
+        argv.insert(0, "run")
+    elif not argv:
+        argv = ["check"]
+
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.command == "run" and not args.repo and not args.repo_path:
+        parser.error("run requiere <repo> o --repo-path")
+    cfg = load_config()
+
+    if args.command == "run":
+        harness = Harness(cfg, args)
+        apply_overrides(harness, args)
+        if harness.mode == "auto":
+            meta = read_text(harness.memory.proyecto / "meta-actual.md") or read_text(
+                harness.obsidian / "Proyectos" / "meta-actual.md"
+            )
+            high_risk = any(k.lower() in meta.lower() for k in cfg.get("high_risk_keywords", []))
+            harness.mode = "quick" if len(meta) < 300 and not high_risk else "standard"
+            harness.trace["mode"] = harness.mode
+            harness.log(f"   Modo auto resuelto a: {harness.mode}")
+        harness.run()
+        return
+
+    if args.command == "audit":
+        result = run_audit(cfg, args.repo or args.repo_name,
+                           getattr(args, "repo_path", None))
+        if args.json:
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+        else:
+            print(format_audit(result))
+        return
+
+    if args.command == "check":
+        result = run_audit(cfg, None)
+        print(format_audit(result))
+        hard_failures = [c for c in result["failed"] if c["severity"] == "fail"]
+        raise SystemExit(1 if hard_failures else 0)
+
+    if args.command == "evolve":
+        report = run_evolve(cfg, apply=args.apply)
+        print(f"📈 Informe de evolución: {report}")
+        return
+
+    parser.print_help()
+
+
+if __name__ == "__main__":
+    main()

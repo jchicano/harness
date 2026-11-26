@@ -1,0 +1,851 @@
+"""Tests del harness. Se ejecutan con:
+
+    python3 -m unittest discover -s tests -v
+
+No invocan agentes ni la red: cubren las piezas deterministas (presets,
+diff, seguridad, veredicto, memoria, auditoría y evolución).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import harness  # noqa: E402
+
+
+def git(repo: Path, *args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["git", *args], cwd=repo, capture_output=True, text=True, check=False
+    )
+
+
+def init_git_repo(repo: Path) -> None:
+    git(repo, "init", "-q")
+    git(repo, "config", "user.email", "test@example.com")
+    git(repo, "config", "user.name", "Test")
+    (repo / "README.md").write_text("inicio\n", encoding="utf-8")
+    git(repo, "add", "README.md")
+    git(repo, "commit", "-q", "-m", "init")
+
+
+class PresetTests(unittest.TestCase):
+    def cfg(self):
+        return {
+            "presets": {
+                "base": {
+                    "builder": {"cli": "opencode", "model": "m1"},
+                    "reviewer": {"cli": "opencode", "model": "m2"},
+                },
+                "eco": {"extends": "base", "builder": {"model": "eco"}},
+                "deep": {"extends": "base", "reviewer": {"model": "deep"}},
+            }
+        }
+
+    def test_extends_inherits_and_overrides(self):
+        preset = harness.resolve_preset(self.cfg(), "eco")
+        self.assertEqual(preset["builder"]["cli"], "opencode")
+        self.assertEqual(preset["builder"]["model"], "eco")
+        self.assertEqual(preset["reviewer"]["model"], "m2")
+
+    def test_missing_preset_fails(self):
+        with self.assertRaises(SystemExit):
+            harness.resolve_preset(self.cfg(), "nope")
+
+    def test_circular_inheritance_fails(self):
+        cfg = {"presets": {"a": {"extends": "b"}, "b": {"extends": "a"}}}
+        with self.assertRaises(SystemExit):
+            harness.resolve_preset(cfg, "a")
+
+    def test_deep_merge_keeps_sibling_keys(self):
+        cfg = {
+            "presets": {
+                "base": {"builder": {"cli": "x", "timeout": 10}},
+                "child": {"extends": "base", "builder": {"timeout": 20}},
+            }
+        }
+        preset = harness.resolve_preset(cfg, "child")
+        self.assertEqual(preset["builder"]["cli"], "x")
+        self.assertEqual(preset["builder"]["timeout"], 20)
+
+
+class RepoPathTests(unittest.TestCase):
+    def test_valid_child(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            (base / "repo").mkdir()
+            resolved = harness.resolve_repo_path(base, "repo")
+            self.assertEqual(resolved, (base / "repo").resolve())
+
+    def test_traversal_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "base"
+            base.mkdir()
+            (Path(tmp) / "evil").mkdir()
+            with self.assertRaises(SystemExit):
+                harness.resolve_repo_path(base, "../evil")
+
+    def test_base_itself_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(SystemExit):
+                harness.resolve_repo_path(Path(tmp), ".")
+
+
+class VerifyCommandTests(unittest.TestCase):
+    def test_commands_are_parsed(self):
+        cfg = {"repos": {"r": {"verify_commands": ["python3 -m unittest", ["git", "status"]]}}}
+        commands = harness.verify_commands_for(cfg, "r")
+        self.assertEqual(commands, [["python3", "-m", "unittest"], ["git", "status"]])
+
+    def test_overrides_appended(self):
+        cfg = {"repos": {"r": {"verify_commands": [["echo", "a"]]}}}
+        commands = harness.verify_commands_for(cfg, "r", ["echo b"])
+        self.assertEqual(commands[-1], ["echo", "b"])
+
+    def test_unknown_repo_returns_overrides(self):
+        cfg = {"repos": {}}
+        self.assertEqual(harness.verify_commands_for(cfg, "x"), [])
+
+
+class DiffTests(unittest.TestCase):
+    def test_git_diff_includes_untracked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            init_git_repo(repo)
+            (repo / "README.md").write_text("cambiado\n", encoding="utf-8")
+            (repo / "nuevo.txt").write_text("hola\n", encoding="utf-8")
+
+            diff = harness.collect_diff(repo, {"max_diff_chars": 100000})
+            self.assertIn("README.md", diff.files)
+            self.assertIn("nuevo.txt", diff.files)
+            self.assertIn("+hola", diff.text)
+
+    def test_git_diff_without_commits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            git(repo, "init", "-q")
+            (repo / "a.txt").write_text("uno\n", encoding="utf-8")
+            git(repo, "add", "a.txt")
+            (repo / "b.txt").write_text("dos\n", encoding="utf-8")
+
+            diff = harness.collect_diff(repo, {"max_diff_chars": 100000})
+            self.assertIn("a.txt", diff.files)
+            self.assertIn("b.txt", diff.files)
+
+    def test_snapshot_mode_without_git(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / "a.txt").write_text("uno\n", encoding="utf-8")
+            cfg = {"max_diff_chars": 100000}
+            baseline = harness.snapshot_tree(repo, cfg)
+            (repo / "a.txt").write_text("dos\n", encoding="utf-8")
+            (repo / "b.txt").write_text("nuevo\n", encoding="utf-8")
+
+            diff = harness.collect_diff(repo, cfg, baseline)
+            self.assertFalse(diff.is_git)
+            self.assertIn("a.txt", diff.files)
+            self.assertIn("b.txt", diff.files)
+            self.assertIn("-uno", diff.text)
+            self.assertIn("+dos", diff.text)
+            self.assertIn("+nuevo", diff.text)
+
+    def test_truncation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / "big.txt").write_text("x" * 500, encoding="utf-8")
+            cfg = {"max_diff_chars": 50}
+            baseline = harness.snapshot_tree(repo, cfg)
+            (repo / "big.txt").write_text("y" * 500, encoding="utf-8")
+            diff = harness.collect_diff(repo, cfg, baseline)
+            self.assertLessEqual(len(diff.text), 50)
+
+
+class SecurityTests(unittest.TestCase):
+    def cfg(self, **extra):
+        base = {
+            "forbidden_diff_patterns": ["pdb.set_trace()"],
+            "warn_diff_patterns": ["console.log("],
+            "test_weakening_patterns": ["pytest.mark.skip"],
+            "blocking_severities": ["high", "medium"],
+        }
+        base.update(extra)
+        return base
+
+    def test_secret_detected(self):
+        diff = '+API = "AKIAABCDEFGHIJKLMNOP"\n'
+        findings = harness.scan_diff(diff, self.cfg())
+        self.assertTrue(any(f["kind"] == "secret" for f in findings))
+
+    def test_placeholder_not_flagged(self):
+        diff = '+key = os.environ["API_KEY"]\n'
+        findings = harness.scan_diff(diff, self.cfg())
+        self.assertFalse(any(f["kind"] == "secret" for f in findings))
+
+    def test_private_key_detected(self):
+        diff = "+-----BEGIN RSA PRIVATE KEY-----\n"
+        findings = harness.scan_diff(diff, self.cfg())
+        self.assertTrue(any(f["kind"] == "secret" for f in findings))
+
+    def test_forbidden_pattern(self):
+        diff = "+    pdb.set_trace()\n"
+        findings = harness.scan_diff(diff, self.cfg())
+        self.assertTrue(any(f["kind"] == "forbidden" for f in findings))
+
+    def test_test_weakening(self):
+        diff = "+@pytest.mark.skip\n"
+        findings = harness.scan_diff(diff, self.cfg())
+        self.assertTrue(any(f["kind"] == "test_weakening" for f in findings))
+
+    def test_warn_pattern_is_low(self):
+        diff = "+console.log('x')\n"
+        findings = harness.scan_diff(diff, self.cfg())
+        warn = [f for f in findings if f["kind"] == "debug"]
+        self.assertEqual(warn[0]["severity"], "low")
+        self.assertEqual(harness.blocking_findings(findings, self.cfg()), [])
+
+    def test_protected_path(self):
+        findings = harness.scan_diff(
+            "", self.cfg(), ["config.json"], {"protected_paths": ["config.json"]}
+        )
+        self.assertTrue(any(f["kind"] == "protected_path" for f in findings))
+
+    def test_redaction(self):
+        text = 'token = "sk-abcdefghijklmnopqrstuvwxyz123456"'
+        self.assertIn("[REDACTED", harness.redact(text))
+        self.assertNotIn("sk-abcdefghijklmnopqrstuvwxyz123456", harness.redact(text))
+
+
+class VerdictTests(unittest.TestCase):
+    def test_json_approved(self):
+        verdict = harness.parse_verdict('{"verdict":"APPROVED","summary":"ok","findings":[]}')
+        self.assertTrue(verdict.approved)
+        self.assertTrue(verdict.parsed)
+
+    def test_json_changes_requested(self):
+        verdict = harness.parse_verdict(
+            '{"verdict":"CHANGES_REQUESTED","summary":"no","findings":[{"issue":"x"}]}'
+        )
+        self.assertFalse(verdict.approved)
+        self.assertEqual(len(verdict.findings), 1)
+
+    def test_json_embedded_in_prose(self):
+        text = 'Aquí está mi revisión:\n```json\n{"verdict":"APPROVED","summary":"ok"}\n```'
+        self.assertTrue(harness.parse_verdict(text).approved)
+
+    def test_text_fallback_approved(self):
+        self.assertTrue(harness.parse_verdict("Todo correcto. APROBADO.").approved)
+
+    def test_text_fallback_negative_wins(self):
+        self.assertFalse(harness.parse_verdict("NO APROBADO: falta test").approved)
+
+    def test_ambiguous_fails_closed(self):
+        self.assertFalse(harness.parse_verdict("Me parece razonable.").approved)
+
+
+class AgentOutputTests(unittest.TestCase):
+    def test_parse_json_events(self):
+        stdout = "\n".join(
+            [
+                json.dumps({"type": "text", "sessionID": "s1", "part": {"text": "hola"}}),
+                json.dumps({"type": "text", "part": {"text": "mundo"}}),
+                json.dumps(
+                    {
+                        "type": "step_finish",
+                        "part": {
+                            "cost": 0.5,
+                            "tokens": {"input": 10, "output": 5, "cache": {"read": 2}},
+                        },
+                    }
+                ),
+            ]
+        )
+        text, meta = harness.parse_agent_output(stdout, True)
+        self.assertEqual(text, "hola\nmundo")
+        self.assertEqual(meta["session_id"], "s1")
+        self.assertAlmostEqual(meta["cost"], 0.5)
+        self.assertEqual(meta["tokens"]["input"], 10)
+        self.assertEqual(meta["tokens"]["cache_read"], 2)
+
+    def test_plain_text_passthrough(self):
+        text, meta = harness.parse_agent_output("texto plano", False)
+        self.assertEqual(text, "texto plano")
+        self.assertEqual(meta["cost"], 0.0)
+
+    def test_stdin_invocation(self):
+        spec = {
+            "cli": "opencode",
+            "args_template": ["run", "--format", "json"],
+            "stdin_prompt": True,
+            "model": "m",
+            "agent": "build",
+        }
+        cmd, stdin_text = harness.build_agent_invocation(spec, "hola")
+        self.assertEqual(cmd[:4], ["opencode", "run", "--format", "json"])
+        self.assertIn("--model", cmd)
+        self.assertIn("--agent", cmd)
+        self.assertEqual(stdin_text, "hola")
+        self.assertNotIn("hola", cmd)
+
+    def test_argv_invocation(self):
+        spec = {"cli": "pi", "args_template": ["--prompt", "{prompt}"], "stdin_prompt": False}
+        cmd, stdin_text = harness.build_agent_invocation(spec, "hola")
+        self.assertEqual(cmd, ["pi", "--prompt", "hola"])
+        self.assertIsNone(stdin_text)
+
+    def test_default_prompt_appended(self):
+        spec = {"cli": "x", "args_template": ["run"], "stdin_prompt": False}
+        cmd, stdin_text = harness.build_agent_invocation(spec, "hola")
+        self.assertEqual(cmd, ["x", "run", "hola"])
+        self.assertIsNone(stdin_text)
+
+
+class InstinctTests(unittest.TestCase):
+    def test_parse_and_format_roundtrip(self):
+        line = harness.format_instinct(7, 3, "regla útil", "repo1")
+        parsed = harness.parse_instinct_line(line)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["score"], 7)
+        self.assertEqual(parsed["seen"], 3)
+        self.assertEqual(parsed["scope"], "repo1")
+        self.assertEqual(parsed["rule"], "regla útil")
+
+    def test_record_increments(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            memory = harness.Memory(Path(tmp), "repo1", {})
+            first = memory.record_instinct("regla", delta=1)
+            second = memory.record_instinct("regla", delta=1)
+            self.assertEqual(first["score"], 4)
+            self.assertEqual(second["score"], 5)
+            self.assertEqual(second["seen"], 2)
+
+    def test_promotion_is_scoped_to_repo(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            memory = harness.Memory(root, "repo1", {})
+            memory.record_instinct("regla promovida", delta=5)  # score 8
+            memory.record_instinct("regla promovida", delta=0)  # seen 2
+            memory.record_instinct("regla promovida", delta=0)  # seen 3 -> promoción
+
+            global_text = (root / "Memoria" / "instintos.md").read_text(encoding="utf-8")
+            self.assertIn("[repo1]", global_text)
+
+            same = harness.Memory(root, "repo1", {}).read_context("feature-nueva")
+            other = harness.Memory(root, "repo2", {}).read_context("feature-nueva")
+            self.assertIn("regla promovida", same.instincts)
+            self.assertNotIn("regla promovida", other.instincts)
+
+    def test_meta_high_risk(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = root / "Proyectos" / "repo1"
+            project.mkdir(parents=True)
+            (project / "meta-actual.md").write_text("Cambiar la autenticación", encoding="utf-8")
+            memory = harness.Memory(root, "repo1", {"high_risk_keywords": ["auth", "autenticación"]})
+            context = memory.read_context("feature-nueva")
+            self.assertTrue(context.high_risk)
+
+    def test_project_meta_preferred_over_global(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = root / "Proyectos" / "repo1"
+            project.mkdir(parents=True)
+            (project / "meta-actual.md").write_text("meta local", encoding="utf-8")
+            (root / "Proyectos" / "meta-actual.md").write_text("meta global", encoding="utf-8")
+            memory = harness.Memory(root, "repo1", {})
+            context = memory.read_context("feature-nueva")
+            self.assertEqual(context.meta, "meta local")
+
+
+class AuditTests(unittest.TestCase):
+    def test_audit_reports_checks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "projects"
+            base.mkdir()
+            obsidian = Path(tmp) / "vault"
+            (obsidian / "Memoria").mkdir(parents=True)
+            (obsidian / "Proyectos").mkdir(parents=True)
+            cfg = {
+                "version": 2,
+                "base_projects": str(base),
+                "obsidian_harness_dir": str(obsidian),
+                "default_preset": "eco",
+                "presets": {
+                    "base": {
+                        "builder": {"cli": "python3"},
+                        "planner": {"cli": "python3"},
+                        "reviewer": {"cli": "python3"},
+                    },
+                    "eco": {"extends": "base"},
+                },
+                "blocked_patterns": ["rm -rf /"],
+                "forbidden_diff_patterns": ["pdb.set_trace()"],
+                "require_clean_tree": True,
+                "trace_redaction": True,
+                "max_verify_retries": 2,
+                "max_review_rounds": 1,
+                "repos": {},
+            }
+            audit = harness.run_audit(cfg)
+            self.assertGreater(audit["total"], 0)
+            self.assertIn("checks", audit)
+            self.assertIn("score", audit)
+            config_checks = [c for c in audit["checks"] if c["category"] == "Config"]
+            self.assertTrue(all(c["ok"] for c in config_checks))
+
+    def test_audit_detects_invalid_config(self):
+        cfg = {"version": 1, "presets": {}, "base_projects": "/no/existe/xyz"}
+        audit = harness.run_audit(cfg)
+        failed = [c for c in audit["failed"]]
+        self.assertTrue(any("v2" in c["name"] for c in failed))
+        self.assertTrue(any("base/eco" in c["name"] for c in failed))
+
+    def test_audit_accepts_explicit_repo_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base = root / "projects"
+            base.mkdir()
+            repo = root / "orca" / "workspaces" / "demo" / "wt"
+            repo.mkdir(parents=True)
+            init_git_repo(repo)
+            obsidian = root / "vault"
+            (obsidian / "Memoria").mkdir(parents=True)
+            (obsidian / "Proyectos").mkdir(parents=True)
+            cfg = {
+                "version": 2,
+                "base_projects": str(base),
+                "obsidian_harness_dir": str(obsidian),
+                "default_preset": "eco",
+                "presets": {
+                    "base": {
+                        "builder": {"cli": "python3"},
+                        "planner": {"cli": "python3"},
+                        "reviewer": {"cli": "python3"},
+                    },
+                    "eco": {"extends": "base"},
+                },
+                "blocked_patterns": ["rm -rf /"],
+                "forbidden_diff_patterns": ["pdb.set_trace()"],
+                "require_clean_tree": True,
+                "trace_redaction": True,
+                "repos": {
+                    "demo": {
+                        "verify_commands": [["python3", "-c", "pass"]],
+                        "eval_commands": [["python3", "-c", "pass"]],
+                    }
+                },
+            }
+            audit = harness.run_audit(cfg, None, str(repo))
+            repo_checks = {c["name"]: c for c in audit["checks"]
+                           if c["category"] == "Repositorio"}
+            self.assertTrue(repo_checks["existe"]["ok"])
+            self.assertTrue(repo_checks["es git"]["ok"])
+            self.assertTrue(repo_checks["verify_commands"]["ok"])
+            quality = {c["name"]: c for c in audit["checks"]
+                       if c["category"] == "Calidad"}
+            self.assertTrue(quality["eval/aceptación"]["ok"])
+
+
+class EvolveTests(unittest.TestCase):
+    def test_evolve_writes_report_and_detects_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runs = Path(tmp)
+            trace = {
+                "version": 2,
+                "run_id": "r1",
+                "repo": "repo1",
+                "skill": "bugfix",
+                "preset": "eco",
+                "outcome": "failed_verify",
+                "duration_s": 12.0,
+                "steps": [{"phase": "verify_1", "ok": False}],
+            }
+            (runs / "r1.json").write_text(json.dumps(trace), encoding="utf-8")
+            original = harness.RUNS_DIR
+            harness.RUNS_DIR = runs
+            try:
+                report = harness.run_evolve(
+                    {"obsidian_harness_dir": str(Path(tmp) / "vault")}, apply=False
+                )
+            finally:
+                harness.RUNS_DIR = original
+            self.assertTrue(report.exists())
+            content = report.read_text(encoding="utf-8")
+            self.assertIn("verify_1", content)
+
+    def test_evolve_excludes_dry_runs_from_stats(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runs = Path(tmp)
+            common = {"version": 2, "repo": "repo1", "skill": "bugfix", "preset": "eco"}
+            (runs / "r1.json").write_text(json.dumps({
+                **common, "run_id": "r1", "outcome": "success",
+                "duration_s": 10.0, "steps": [],
+            }), encoding="utf-8")
+            for index in range(3):
+                (runs / f"dry{index}.json").write_text(json.dumps({
+                    **common, "run_id": f"dry{index}", "outcome": "dry_run",
+                    "duration_s": 0.0, "steps": [],
+                }), encoding="utf-8")
+            original = harness.RUNS_DIR
+            harness.RUNS_DIR = runs
+            try:
+                report = harness.run_evolve({}, apply=False)
+            finally:
+                harness.RUNS_DIR = original
+            content = report.read_text(encoding="utf-8")
+            self.assertIn("Trazas analizadas: 1 (+3 dry-run excluidas)", content)
+            self.assertNotIn("Tasa de éxito baja", content)
+
+
+class IntegrationTests(unittest.TestCase):
+    """Flujo completo con un CLI falso: sin red ni modelos reales."""
+
+    def _setup(self, review_verdict: str = "APPROVED", max_review_rounds: int = 0):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        base = root / "projects"
+        repo = base / "demo"
+        repo.mkdir(parents=True)
+        init_git_repo(repo)
+        git(repo, "checkout", "-q", "-b", "work")
+
+        obsidian = root / "vault"
+        project = obsidian / "Proyectos" / "demo"
+        project.mkdir(parents=True)
+        (project / "meta-actual.md").write_text(
+            "Añade calc.mul(a, b) y un test unittest.", encoding="utf-8"
+        )
+        (obsidian / "Memoria").mkdir(parents=True)
+        (obsidian / "Memoria" / "reglas-codigo.md").write_text(
+            "No toques nada fuera de la meta.", encoding="utf-8"
+        )
+        (obsidian / "Skills").mkdir(parents=True)
+        (obsidian / "Skills" / "feature-nueva.md").write_text(
+            "Implementa y prueba.", encoding="utf-8"
+        )
+
+        script = root / "fake_agent.py"
+        script.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "prompt = sys.stdin.read()\n"
+            "def emit(text):\n"
+            "    print(json.dumps({'type': 'text', 'part': {'text': text}}), flush=True)\n"
+            "if 'FASE 1' in prompt:\n"
+            "    emit('Plan: crear calc.py y tests.')\n"
+            "elif 'FASE 2' in prompt or 'FASE 3b' in prompt:\n"
+            "    open('calc.py', 'w').write('def mul(a, b):\\n    return a * b\\n')\n"
+            "    os.makedirs('tests', exist_ok=True)\n"
+            "    open('tests/test_calc.py', 'w').write(\n"
+            "        'import unittest\\nfrom calc import mul\\n'\n"
+            "        'class T(unittest.TestCase):\\n'\n"
+            "        '    def test_mul(self):\\n'\n"
+            "        '        self.assertEqual(mul(2, 3), 6)\\n')\n"
+            "    emit('Implementado.')\n"
+            "elif 'FASE 3' in prompt:\n"
+            "    emit(json.dumps({'verdict': %r, 'summary': 'auto', 'findings': []}))\n"
+            "elif 'FASE 4b' in prompt:\n"
+            "    emit('Corregido.')\n"
+            "else:\n"
+            "    emit('ok')\n"
+            "print(json.dumps({'type': 'step_finish', 'part': {'cost': 0.0, "
+            "'tokens': {'input': 1, 'output': 1}}}), flush=True)\n"
+            % review_verdict,
+            encoding="utf-8",
+        )
+        script.chmod(0o755)
+
+        cfg = {
+            "version": 2,
+            "base_projects": str(base),
+            "obsidian_harness_dir": str(obsidian),
+            "default_preset": "eco",
+            "default_mode": "standard",
+            "max_verify_retries": 0,
+            "max_review_rounds": max_review_rounds,
+            "require_clean_tree": True,
+            "trace_redaction": True,
+            "max_diff_chars": 60000,
+            "max_file_bytes": 262144,
+            "command_timeout": 60,
+            "blocking_severities": ["high", "medium"],
+            "ignore_dirs": [".git", "__pycache__"],
+            "presets": {
+                "base": {
+                    "builder": {"cli": str(script), "args_template": [], "stdin_prompt": True},
+                    "planner": {"cli": str(script), "args_template": [], "stdin_prompt": True},
+                    "reviewer": {"cli": str(script), "args_template": [], "stdin_prompt": True},
+                },
+                "eco": {"extends": "base"},
+            },
+            "model_profiles": {},
+            "repos": {
+                "demo": {
+                    "verify_commands": [
+                        ["python3", "-m", "unittest", "discover", "-s", "tests", "-v"]
+                    ],
+                    "eval_commands": [],
+                }
+            },
+            "blocked_patterns": ["rm -rf /"],
+            "forbidden_diff_patterns": ["pdb.set_trace()"],
+            "warn_diff_patterns": [],
+            "test_weakening_patterns": ["pytest.mark.skip"],
+            "high_risk_keywords": [],
+        }
+        return cfg, repo, obsidian, root
+
+    def _args(self):
+        import argparse
+
+        return argparse.Namespace(
+            repo="demo", skill="feature-nueva", preset="eco", mode="standard",
+            meta=None, verify_cmd=[], worktree=None, allow_dirty=False,
+            skip_review=False, force=False, dry_run=False, json=False, yes=True,
+            model_builder=None, model_reviewer=None,
+            agent_builder=None, agent_reviewer=None,
+        )
+
+    def test_end_to_end_success(self):
+        cfg, repo, obsidian, root = self._setup()
+        original_runs = harness.RUNS_DIR
+        original_lock = harness.LOCK_PATH
+        harness.RUNS_DIR = root / "runs"
+        harness.LOCK_PATH = harness.RUNS_DIR / ".lock"
+        try:
+            runner = harness.Harness(cfg, self._args())
+            with self.assertRaises(SystemExit) as ctx:
+                runner.run()
+        finally:
+            harness.RUNS_DIR = original_runs
+            harness.LOCK_PATH = original_lock
+
+        self.assertEqual(ctx.exception.code, 0)
+        self.assertEqual(runner.trace["outcome"], "success")
+        self.assertTrue((repo / "calc.py").exists())
+        self.assertTrue((repo / "tests" / "test_calc.py").exists())
+        self.assertTrue((runner.trace.get("verdict") or {}).get("approved"))
+        self.assertTrue((runner.trace.get("verification") or {}).get("ok"))
+        self.assertTrue((root / "runs" / "index.jsonl").exists())
+        self.assertTrue((obsidian / "Proyectos" / "demo" / "instintos.md").exists())
+
+    def test_review_gate_blocks(self):
+        cfg, repo, obsidian, root = self._setup(review_verdict="CHANGES_REQUESTED")
+        original_runs = harness.RUNS_DIR
+        original_lock = harness.LOCK_PATH
+        harness.RUNS_DIR = root / "runs"
+        harness.LOCK_PATH = harness.RUNS_DIR / ".lock"
+        try:
+            runner = harness.Harness(cfg, self._args())
+            with self.assertRaises(SystemExit) as ctx:
+                runner.run()
+        finally:
+            harness.RUNS_DIR = original_runs
+            harness.LOCK_PATH = original_lock
+
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertEqual(runner.trace["outcome"], "failed_review")
+
+
+class WorktreeTests(unittest.TestCase):
+    def _setup(self):
+        import argparse
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        base = root / "projects"
+        repo = base / "demo"
+        repo.mkdir(parents=True)
+        init_git_repo(repo)
+        git(repo, "checkout", "-q", "-b", "work")
+
+        cfg = {
+            "base_projects": str(base),
+            "obsidian_harness_dir": str(root / "vault"),
+            "default_preset": "eco",
+            "default_mode": "standard",
+            "presets": {
+                "base": {"builder": {"cli": "opencode"}},
+                "eco": {"extends": "base"},
+            },
+            "model_profiles": {},
+            "repos": {"demo": {"verify_commands": [["python3", "-c", "pass"]]}},
+        }
+
+        def args(**extra):
+            values = dict(
+                repo="demo", preset="eco", mode="standard", skill="feature-nueva",
+                verify_cmd=[], json=False, worktree="wt", worktree_backend="git",
+            )
+            values.update(extra)
+            return argparse.Namespace(**values)
+
+        return root, base, repo, cfg, args
+
+    def test_creates_isolated_worktree_and_switches_repo_path(self):
+        root, base, repo, cfg, args = self._setup()
+        runner = harness.Harness(cfg, args())
+        runner._create_worktree()
+
+        wt = (base / ".worktrees" / "demo-wt").resolve()
+        self.assertTrue((wt / "README.md").exists())
+        self.assertEqual(runner.repo_path.resolve(), wt)
+        self.assertEqual(git(wt, "branch", "--show-current").stdout.strip(),
+                         "harness/demo-wt")
+        self.assertEqual(runner.trace["worktree"]["branch"], "harness/demo-wt")
+        self.assertEqual(runner.trace["worktree"]["backend"], "git")
+
+    def test_backend_selection(self):
+        self.assertEqual(harness.select_worktree_backend("auto", True), "orca")
+        self.assertEqual(harness.select_worktree_backend("auto", False), "git")
+        self.assertEqual(harness.select_worktree_backend("git", True), "git")
+        self.assertEqual(harness.select_worktree_backend("orca", False), "orca")
+        self.assertEqual(harness.select_worktree_backend(None, False), "git")
+
+    def test_orca_backend_builds_command_and_switches_path(self):
+        root, base, repo, cfg, args = self._setup()
+        target = root / "orca" / "workspaces" / "demo" / "wt"
+        target.mkdir(parents=True)
+        payload = {
+            "ok": True,
+            "result": {"worktree": {"path": str(target), "id": "demo::target"}},
+        }
+        calls = []
+
+        def fake_run(cmd, cwd, **kwargs):
+            calls.append(list(cmd))
+            return harness.ProcessResult(True, json.dumps(payload), "", 0.05)
+
+        orig_run, orig_orca, orig_head = (
+            harness.run_process, harness.orca_command, harness.git_head
+        )
+        harness.run_process = fake_run
+        harness.orca_command = lambda: "orca"
+        harness.git_head = lambda path: "abc123"
+        try:
+            runner = harness.Harness(cfg, args(worktree_backend="orca"))
+            self.assertTrue(runner._create_orca_worktree(strict=True))
+        finally:
+            harness.run_process = orig_run
+            harness.orca_command = orig_orca
+            harness.git_head = orig_head
+
+        cmd = calls[0]
+        self.assertEqual(cmd[:3], ["orca", "worktree", "create"])
+        self.assertIn(f"path:{repo.resolve()}", cmd)
+        self.assertIn("--no-parent", cmd)
+        self.assertEqual(cmd[cmd.index("--setup") + 1], "skip")
+        self.assertEqual(cmd[cmd.index("--branch") + 1], "harness/demo-wt")
+        self.assertEqual(cmd[cmd.index("--base-branch") + 1], "abc123")
+        self.assertEqual(runner.repo_path, target.resolve())
+        self.assertEqual(runner.trace["worktree"]["backend"], "orca")
+        self.assertEqual(runner.trace["worktree"]["id"], "demo::target")
+
+    def test_orca_backend_reports_repo_not_registered(self):
+        root, base, repo, cfg, args = self._setup()
+        payload = {"ok": False, "error": {"message": "repo_not_found"}}
+
+        def fake_run(cmd, cwd, **kwargs):
+            return harness.ProcessResult(False, json.dumps(payload), "", 0.05)
+
+        orig_run, orig_orca, orig_head = (
+            harness.run_process, harness.orca_command, harness.git_head
+        )
+        harness.run_process = fake_run
+        harness.orca_command = lambda: "orca"
+        harness.git_head = lambda path: "abc123"
+        try:
+            runner = harness.Harness(cfg, args(worktree_backend="orca"))
+            with self.assertRaises(SystemExit) as ctx:
+                runner._create_orca_worktree(strict=True)
+        finally:
+            harness.run_process = orig_run
+            harness.orca_command = orig_orca
+            harness.git_head = orig_head
+
+        self.assertIn("no está registrado", str(ctx.exception))
+
+    def test_repo_path_uses_orca_layout_name_for_memory(self):
+        root, base, repo, cfg, args = self._setup()
+        path = root / "orca" / "workspaces" / "demo" / "fix-login"
+        path.mkdir(parents=True)
+        runner = harness.Harness(
+            cfg, args(repo=None, repo_path=str(path), worktree=None,
+                      worktree_backend="git"),
+        )
+        self.assertEqual(runner.repo_name, "demo")
+        self.assertEqual(runner.repo_path, path.resolve())
+        self.assertEqual(runner.memory.proyecto.name, "demo")
+        self.assertEqual(runner.verify_commands, [["python3", "-c", "pass"]])
+
+    def test_default_repo_name_plain_folder(self):
+        self.assertEqual(harness.default_repo_name(Path("/tmp/checkout")), "checkout")
+
+    def test_parser_allows_repo_path_without_repo(self):
+        parser = harness.build_parser()
+        args = parser.parse_args(["run", "--repo-path", "/tmp/checkout", "--skill", "bugfix"])
+        self.assertIsNone(args.repo)
+        self.assertEqual(args.repo_path, "/tmp/checkout")
+        self.assertEqual(args.worktree_backend, "auto")
+
+
+class ProcessTests(unittest.TestCase):
+    def test_captures_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = harness.run_process(
+                [sys.executable, "-c", "print('ok')"], Path(tmp), timeout=10
+            )
+            self.assertTrue(result.ok)
+            self.assertEqual(result.stdout.strip(), "ok")
+
+    def test_timeout_is_reported(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = harness.run_process(
+                [sys.executable, "-c", "import time; time.sleep(5)"],
+                Path(tmp),
+                timeout=1,
+            )
+            self.assertFalse(result.ok)
+            self.assertTrue(result.timed_out)
+
+    def test_missing_binary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = harness.run_process(["definitely-not-a-binary-xyz"], Path(tmp), timeout=5)
+            self.assertFalse(result.ok)
+            self.assertEqual(result.returncode, 127)
+
+    def test_pwd_matches_cwd(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = harness.run_process(
+                [sys.executable, "-c", "import os; print(os.environ.get('PWD'))"],
+                Path(tmp),
+                timeout=10,
+            )
+            self.assertTrue(result.ok)
+            self.assertEqual(result.stdout.strip(), str(Path(tmp).resolve()))
+
+
+class UtilityTests(unittest.TestCase):
+    def test_truncate(self):
+        self.assertEqual(harness.truncate("abc", 10), "abc")
+        out = harness.truncate("a" * 20, 5)
+        self.assertTrue(out.startswith("aaaaa"))
+        self.assertIn("truncado", out)
+
+    def test_sha256_stable(self):
+        self.assertEqual(harness.sha256_text("x"), harness.sha256_text("x"))
+        self.assertNotEqual(harness.sha256_text("x"), harness.sha256_text("y"))
+
+
+if __name__ == "__main__":
+    unittest.main()
