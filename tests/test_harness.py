@@ -504,6 +504,30 @@ class EvolveTests(unittest.TestCase):
             self.assertIn("Trazas analizadas: 1 (+3 dry-run excluidas)", content)
             self.assertNotIn("Tasa de éxito baja", content)
 
+    def test_evolve_apply_writes_low_confidence_instincts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runs = Path(tmp) / "runs"
+            runs.mkdir()
+            vault = Path(tmp) / "vault"
+            trace = {
+                "version": 2, "run_id": "r1", "repo": "repo1",
+                "skill": "bugfix", "preset": "eco",
+                "outcome": "failed_verify", "duration_s": 9.0,
+                "steps": [{"phase": "verify_1", "ok": False}],
+            }
+            (runs / "r1.json").write_text(json.dumps(trace), encoding="utf-8")
+            original = harness.RUNS_DIR
+            harness.RUNS_DIR = runs
+            try:
+                harness.run_evolve({"obsidian_harness_dir": str(vault)}, apply=True)
+            finally:
+                harness.RUNS_DIR = original
+            instincts = vault / "Memoria" / "instintos.md"
+            self.assertTrue(instincts.exists())
+            content = instincts.read_text(encoding="utf-8")
+            self.assertIn("Automejora:", content)
+            self.assertIn("confianza:", content)
+
 
 class IntegrationTests(unittest.TestCase):
     """Flujo completo con un CLI falso: sin red ni modelos reales."""

@@ -262,6 +262,14 @@ python3 harness.py evolve --apply
 propuestas se revisan a mano. Cualquier cambio en el harness se ejecuta con
 aprobación humana explícita (o `--yes`).
 
+El propio harness vive en git (rama `main`). Para automejora segura, trabaja
+en una rama o crea un worktree aislado; el guardrail impide tocar `main` sin
+aprobación:
+
+```bash
+python3 harness.py run harness --skill bugfix --worktree self-improve --yes
+```
+
 ---
 
 ## Auditoría determinista
@@ -270,6 +278,7 @@ aprobación humana explícita (o `--yes`).
 python3 harness.py check          # configuración, CLIs y rutas
 python3 harness.py audit mi-repo  # incluye estado del repo y memoria
 python3 harness.py audit mi-repo --json
+python3 harness.py audit --repo-path /Users/mac/orca/workspaces/mi-repo/fix-login --repo-name mi-repo
 ```
 
 Puntúa por categorías (Config, CLIs, Repositorio, Memoria, Calidad,

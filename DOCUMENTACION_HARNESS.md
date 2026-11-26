@@ -239,5 +239,5 @@ Cubren:
 2. Añadir `eval_commands` (criterios de aceptación ejecutables) a los repos
    importantes.
 3. Ejecutar `evolve` tras una semana de uso y revisar las propuestas.
-4. Inicializar git en `harness/` si quieres aprovechar worktrees y rollback
-   para la automejora.
+4. Usar worktrees (`--worktree`) o ramas para la automejora del harness; `main`
+   está protegido por el guardrail.

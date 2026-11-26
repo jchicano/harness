@@ -6,7 +6,7 @@ Cambios principales de la v2 (ver RECURSOS_INTEGRADOS.md):
 - El diff incluye staged, unstaged y archivos nuevos (antes los untracked eran invisibles).
 - Memoria y meta por proyecto, con instintos atómicos y promoción a globales.
 - Auditoría determinista (`audit`), diagnóstico (`check`) y evolución desde trazas (`evolve`).
-- Guardrails: árbol limpio, lock por repo, escaneo de secretos, agente revisor de solo lectura.
+- Guardrails: árbol limpio, lock de ejecución, escaneo de secretos, agente revisor de solo lectura.
 - Compatible con OpenCode v2 y con Pi cuando esté instalado.
 """
 
@@ -1666,9 +1666,6 @@ def run_audit(cfg: Dict[str, Any], repo_name: Optional[str] = None,
         add("Calidad", "eval/aceptación", bool(repo_cfg.get("eval_commands")),
             "eval_commands" if repo_cfg.get("eval_commands") else "no configurado", "warn",
             "Añade eval_commands o criterios de aceptación verificables.")
-    else:
-        add("Repositorio", "repo de destino", False, "no indicado", "warn",
-            "Ejecuta `harness.py audit <repo>` para auditar un repositorio concreto.")
 
     add("Seguridad", "patrones bloqueados", bool(cfg.get("blocked_patterns")),
         f"{len(cfg.get('blocked_patterns', []))} patrón(es)", "fail",
