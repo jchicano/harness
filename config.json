@@ -8,6 +8,7 @@
   "max_review_rounds": 1,
   "require_clean_tree": true,
   "trace_redaction": true,
+  "obsidian_run_notes": true,
   "max_diff_chars": 60000,
   "max_file_bytes": 262144,
   "command_timeout": 300,

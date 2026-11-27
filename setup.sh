@@ -73,6 +73,85 @@ __pycache__/
 *.pyc
 .DS_Store'
 
+# Base de Obsidian para navegar las corridas (propiedades + vistas).
+CORRIDAS_BASE="$OBSIDIAN/Corridas/Corridas.base"
+if [ ! -f "$CORRIDAS_BASE" ]; then
+  mkdir -p "$OBSIDIAN/Corridas"
+  cat > "$CORRIDAS_BASE" <<'BASE'
+filters:
+  and:
+    - 'file.hasTag("harness/run")'
+
+properties:
+  note.repo:
+    displayName: "Repo"
+  note.skill:
+    displayName: "Skill"
+  note.outcome:
+    displayName: "Resultado"
+  note.preset:
+    displayName: "Preset"
+  note.mode:
+    displayName: "Modo"
+  note.duration_s:
+    displayName: "Duración (s)"
+  note.approved:
+    displayName: "Aprobado"
+  note.verified:
+    displayName: "Verificado"
+  note.date:
+    displayName: "Fecha"
+
+views:
+  - type: table
+    name: "Todas"
+    sort:
+      - property: date
+        direction: DESC
+    order:
+      - file.name
+      - repo
+      - outcome
+      - skill
+      - preset
+      - duration_s
+      - approved
+      - verified
+
+  - type: table
+    name: "Fallidas"
+    filters:
+      and:
+        - 'outcome != "success"'
+    sort:
+      - property: date
+        direction: DESC
+    order:
+      - file.name
+      - repo
+      - outcome
+      - skill
+      - duration_s
+
+  - type: table
+    name: "Por repo"
+    groupBy:
+      property: repo
+      direction: ASC
+    sort:
+      - property: date
+        direction: DESC
+    order:
+      - file.name
+      - outcome
+      - date
+      - duration_s
+BASE
+  echo "✅ Creado: $CORRIDAS_BASE"
+else
+  echo "· Conservado: $CORRIDAS_BASE"
+fi
+
 # ---------------------------------------------------------------------------
 # Guardrails reales de OpenCode (agentes restringidos + políticas)
 # ---------------------------------------------------------------------------

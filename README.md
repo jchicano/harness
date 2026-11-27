@@ -170,7 +170,8 @@ Si se omite, en un layout `.../orca/workspaces/<repo>/<worktree>` se toma
    prohibidos, tests debilitados y rutas protegidas. Si falla, pide corrección
    y reintenta hasta `max_verify_retries`.
 6. **Cierre.** Solo entonces marca `success`, guarda la traza redactada en
-   `runs/` y actualiza instintos/regresiones. **Nunca hace commit ni push.**
+   `runs/`, escribe una nota en `Corridas/<repo>/` y actualiza
+   instintos/regresiones. **Nunca hace commit ni push.**
 
 ---
 
@@ -188,6 +189,9 @@ _Harness/
 │   ├── reglas-codigo.md        # reglas globales
 │   ├── instintos.md            # instintos globales (con scope [repo])
 │   └── regresiones.md          # fallos y motivos
+├── Corridas/
+│   ├── Corridas.base           # vista de Obsidian sobre las corridas
+│   └── <repo>/<run_id>.md      # una nota por ejecución (propiedades + enlaces)
 └── Skills/
     ├── feature-nueva.md
     └── bugfix.md
@@ -204,6 +208,21 @@ Formato de instinto:
 - `[repo]` limita el instinto a ese proyecto.
 - Los instintos de proyecto con confianza ≥ 8 y vistos ≥ 3 se promocionan a
   global **manteniendo el scope del repo**, para no contaminar otros proyectos.
+
+### Corridas en Obsidian
+
+Cada ejecución (excepto `--dry-run`) deja una nota en
+`Corridas/<repo>/<run_id>.md` con propiedades consultables (`repo`, `outcome`,
+`preset`, `approved`, `verified`, `duration_s`…), enlaces a la meta y a los
+instintos del proyecto, el resumen del revisor, sus hallazgos y el resultado
+de la verificación.
+
+`Corridas/Corridas.base` es una vista de Obsidian (Bases) con tres tablas:
+todas las corridas, las fallidas y una agrupada por repo. Se regenera con
+`setup.sh` solo si no existe.
+
+Se puede desactivar con `"obsidian_run_notes": false` en `config.json`. Las
+notas se redactan igual que las trazas y nunca incluyen el diff completo.
 
 ---
 
@@ -256,6 +275,9 @@ python3 harness.py evolve
 
 # Además, registra las propuestas como instintos globales de baja confianza.
 python3 harness.py evolve --apply
+
+# Genera notas Obsidian para corridas antiguas (idempotente).
+python3 harness.py backfill
 ```
 
 `evolve` **nunca** modifica `config.json` ni el propio `harness.py`. Las

@@ -529,6 +529,111 @@ class EvolveTests(unittest.TestCase):
             self.assertIn("confianza:", content)
 
 
+class RunNoteTests(unittest.TestCase):
+    def _runner(self, enabled=True):
+        import argparse
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        cfg = {
+            "base_projects": str(root / "projects"),
+            "obsidian_harness_dir": str(root / "vault"),
+            "default_preset": "eco",
+            "default_mode": "standard",
+            "obsidian_run_notes": enabled,
+            "trace_redaction": True,
+            "presets": {
+                "base": {"builder": {"cli": "opencode"}},
+                "eco": {"extends": "base"},
+            },
+            "model_profiles": {},
+            "repos": {},
+        }
+        args = argparse.Namespace(
+            repo="demo", preset="eco", mode="standard", skill="feature-nueva",
+            verify_cmd=[], json=False, repo_path=None, repo_name=None,
+        )
+        runner = harness.Harness(cfg, args)
+        runner.trace.update({
+            "outcome": "success",
+            "finished_at": "2026-11-27T10:00:00+01:00",
+            "duration_s": 12.5,
+            "verdict": {
+                "approved": True,
+                "summary": "Todo bien.",
+                "findings": [
+                    {"severity": "low", "file": "a.py", "issue": "detalle"},
+                ],
+            },
+            "verification": {
+                "ok": True,
+                "attempts": [{
+                    "attempt": 1, "ok": True,
+                    "results": [{"command": ["python3", "-m", "unittest"], "ok": True}],
+                }],
+            },
+        })
+        diff = harness.DiffSnapshot(
+            text="x" * 20, hash="h", files=["a.py", "tests/test_a.py"],
+        )
+        return runner, root, diff
+
+    def test_markdown_has_properties_links_and_findings(self):
+        runner, root, diff = self._runner()
+        note = runner._run_note_markdown(diff)
+        self.assertIn('outcome: "success"', note)
+        self.assertIn("date: 2026-11-27T10:00:00+01:00", note)
+        self.assertIn("duration_s: 12.5", note)
+        self.assertIn('  - "harness/run"', note)
+        self.assertIn("# demo · success", note)
+        self.assertIn("../../Proyectos/demo/meta-actual.md", note)
+        self.assertIn("| `low` | `a.py` | detalle |", note)
+        self.assertIn("| `python3 -m unittest` | OK |", note)
+        self.assertIn("- `tests/test_a.py`", note)
+
+    def test_write_run_note_creates_file(self):
+        runner, root, diff = self._runner()
+        runner.write_run_note(diff)
+        path = root / "vault" / "Corridas" / "demo" / f"{runner.run_id}.md"
+        self.assertTrue(path.exists())
+        self.assertIn('outcome: "success"', path.read_text(encoding="utf-8"))
+
+    def test_write_run_note_skips_dry_run_and_can_be_disabled(self):
+        runner, root, diff = self._runner()
+        runner.trace["outcome"] = "dry_run"
+        runner.write_run_note(diff)
+        self.assertFalse((root / "vault" / "Corridas").exists())
+
+        runner, root, diff = self._runner(enabled=False)
+        runner.write_run_note(diff)
+        self.assertFalse((root / "vault" / "Corridas").exists())
+
+    def test_backfill_writes_notes_once(self):
+        runner, root, diff = self._runner()
+        runs = root / "runs"
+        runs.mkdir()
+        trace = dict(runner.trace, run_id="r1",
+                     final_diff={"chars": 5, "hash": "h", "files": ["a.py"]})
+        (runs / "r1.json").write_text(json.dumps(trace), encoding="utf-8")
+        (runs / "r2.json").write_text(
+            json.dumps(dict(trace, run_id="r2", outcome="dry_run")),
+            encoding="utf-8",
+        )
+        original = harness.RUNS_DIR
+        harness.RUNS_DIR = runs
+        try:
+            first = harness.backfill_run_notes(runner.cfg)
+            second = harness.backfill_run_notes(runner.cfg)
+        finally:
+            harness.RUNS_DIR = original
+
+        self.assertEqual(first["written"], 1)
+        self.assertEqual(second["written"], 0)
+        self.assertTrue((root / "vault" / "Corridas" / "demo" / "r1.md").exists())
+        self.assertFalse((root / "vault" / "Corridas" / "demo" / "r2.md").exists())
+
+
 class IntegrationTests(unittest.TestCase):
     """Flujo completo con un CLI falso: sin red ni modelos reales."""
 
@@ -661,6 +766,9 @@ class IntegrationTests(unittest.TestCase):
         self.assertTrue((runner.trace.get("verification") or {}).get("ok"))
         self.assertTrue((root / "runs" / "index.jsonl").exists())
         self.assertTrue((obsidian / "Proyectos" / "demo" / "instintos.md").exists())
+        note = obsidian / "Corridas" / "demo" / f"{runner.run_id}.md"
+        self.assertTrue(note.exists())
+        self.assertIn('outcome: "success"', note.read_text(encoding="utf-8"))
 
     def test_review_gate_blocks(self):
         cfg, repo, obsidian, root = self._setup(review_verdict="CHANGES_REQUESTED")

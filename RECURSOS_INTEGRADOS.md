@@ -166,3 +166,36 @@ python3 harness.py run harness-sandbox --dry-run --yes
 El flujo real se prueba con un repositorio de arena y una meta pequeña; el
 harness deja traza, diff y actualiza instintos solo si la revisión y la
 verificación pasan.
+
+---
+
+## 7. Recursos de Obsidian (kepano y `obsidian-skills`)
+
+Revisados a partir de una lista que circuló por X (8 repos de Obsidian). No
+todo es útil para el harness; esta es la evaluación real:
+
+| Recurso | Qué es | Decisión |
+| :--- | :--- | :--- |
+| `kepano-obsidian` | bóveda personal del CEO de Obsidian (estructura y reglas) | Se toman ideas de convención (notas atómicas, propiedades); no se copia la bóveda. |
+| `obsidian-skills` | skills de agente para Markdown, Bases, JSON Canvas, CLI, headless, Defuddle y Knap | Se adoptan **propiedades, tags, enlaces relativos y Bases** para las notas de corrida. No se instala como dependencia. |
+| `Minimal` | tema visual | Cosmético; no afecta al harness. |
+| `Importer` | migrar notas desde Notion/Evernote | Fuera de alcance. |
+| `Web Clipper` | guardar páginas web como notas | Útil para investigación manual; no se integra. |
+| `JSON Canvas` | lienzos infinitos en formato abierto | Candidato futuro: canvas del plan o del diff de una corrida. |
+| `Obsidian Help` | documentación oficial dentro de la bóveda | No aporta al flujo. |
+| `Sample Plugin` | plantilla de plugins | No se desarrollan plugins. |
+
+### Qué se implementó
+
+- **Una nota por corrida** en `Corridas/<repo>/<run_id>.md` con frontmatter
+  (`repo`, `skill`, `preset`, `outcome`, `approved`, `verified`,
+  `duration_s`, `files`, `tags`) y enlaces relativos a la meta y a los
+  instintos del proyecto.
+- **Una Base** (`Corridas.base`) con vistas “Todas”, “Fallidas” y “Por repo”,
+  filtrada por el tag `harness/run`.
+- **Backfill idempotente**: `harness.py backfill` genera notas para las trazas
+  antiguas sin duplicar las existentes.
+- Las notas se generan sin `yaml` ni Obsidian CLI: YAML válido emitido a mano
+  y el mismo redactor que las trazas.
+- Se descarta crear una nota por instinto: los instintos siguen siendo líneas
+  atómicas dentro de un Markdown, más fáciles de auditar y editar a mano.

@@ -1443,6 +1443,7 @@ class Harness:
             "chars": len(diff.text),
         }
         self.save_trace(diff)
+        self.write_run_note(diff)
 
         summary = {
             "run_id": self.run_id,
@@ -1509,6 +1510,123 @@ class Harness:
         }
         with (RUNS_DIR / "index.jsonl").open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(index_line, ensure_ascii=False) + "\n")
+
+    # -- notas de corrida en Obsidian --------------------------------------
+
+    def write_run_note(self, diff: DiffSnapshot) -> None:
+        """Escribe una nota Obsidian por corrida (propiedades + enlaces).
+
+        Es opcional (`obsidian_run_notes`), no rompe la ejecución si la bóveda
+        no está disponible y nunca incluye el diff completo ni secretos.
+        """
+        if not self.cfg.get("obsidian_run_notes", True):
+            return
+        if self.trace.get("outcome") in {None, "started", "dry_run"}:
+            return
+        note = self._run_note_markdown(diff)
+        if self.cfg.get("trace_redaction", True):
+            note = redact(note)
+        path = self.obsidian / "Corridas" / self.repo_name / f"{self.run_id}.md"
+        try:
+            write_text(path, note)
+        except OSError as exc:
+            self.log(f"⚠️  No se pudo escribir la nota de la corrida: {exc}")
+
+    def _run_note_markdown(self, diff: DiffSnapshot) -> str:
+        verdict = self.trace.get("verdict") or {}
+        verification = self.trace.get("verification") or {}
+        attempts = verification.get("attempts") or []
+        last_attempt = attempts[-1] if attempts else {}
+        outcome = str(self.trace.get("outcome", "unknown"))
+        approved = bool(verdict.get("approved"))
+        verified = bool(verification.get("ok"))
+        duration = self.trace.get("duration_s")
+        stamp = str(self.trace.get("finished_at") or now_iso())
+        callout = {
+            "success": "success",
+            "failed_review": "warning",
+        }.get(outcome, "failure")
+        tag = re.sub(r"[^A-Za-z0-9_/-]+", "-", outcome).strip("-") or "unknown"
+        review_state = ("aprobada" if approved
+                        else "no ejecutada" if not verdict else "no aprobada")
+        verify_state = ("OK" if verified
+                        else "no ejecutada" if not attempts else "fallida")
+
+        def quote(value: Any) -> str:
+            return json.dumps(str(value), ensure_ascii=False)
+
+        lines = [
+            "---",
+            f"title: {quote(f'{self.repo_name} · {outcome}')}",
+            f"date: {stamp}",
+            f"run_id: {quote(self.run_id)}",
+            f"repo: {quote(self.repo_name)}",
+            f"skill: {quote(self.args.skill)}",
+            f"preset: {quote(self.preset_name)}",
+            f"mode: {quote(self.mode)}",
+            f"outcome: {quote(outcome)}",
+            f"approved: {'true' if approved else 'false'}",
+            f"verified: {'true' if verified else 'false'}",
+            f"duration_s: {duration if isinstance(duration, (int, float)) else 'null'}",
+            f"files: {len(diff.files)}",
+            "tags:",
+            '  - "harness/run"',
+            f'  - "harness/{tag}"',
+            "---",
+            "",
+            f"# {self.repo_name} · {outcome}",
+            "",
+            f"> [!{callout}] Resultado",
+            f"> Revisión **{review_state}** · "
+            f"verificación **{verify_state}** · "
+            f"{duration if isinstance(duration, (int, float)) else '?'}s",
+            "",
+            f"- **Meta:** [meta del proyecto](../../Proyectos/{self.repo_name}/meta-actual.md)",
+            f"- **Instintos:** [instintos del proyecto](../../Proyectos/{self.repo_name}/instintos.md)",
+            f"- **Skill:** `{self.args.skill}` · **Preset:** `{self.preset_name}` · "
+            f"**Modo:** `{self.mode}`",
+            f"- **Diff:** {len(diff.files)} archivo(s), {len(diff.text)} caracteres",
+            f"- **Traza:** `runs/{self.run_id}.json`",
+            "",
+            "## Resumen del revisor",
+            "",
+            str(verdict.get("summary") or "Sin revisión."),
+            "",
+            "## Hallazgos",
+            "",
+        ]
+
+        findings = verdict.get("findings") or []
+        if findings:
+            lines.extend(["| Severidad | Archivo | Problema |", "| --- | --- | --- |"])
+            for finding in findings:
+                if not isinstance(finding, dict):
+                    continue
+                severity = str(finding.get("severity", "?"))
+                file_name = str(finding.get("file", "—")).replace("|", "\\|")
+                issue = str(finding.get("issue", "")).replace("|", "\\|").replace("\n", " ")
+                lines.append(f"| `{severity}` | `{file_name}` | {issue} |")
+        else:
+            lines.append("Sin hallazgos.")
+
+        lines.extend(["", "## Verificación", ""])
+        results = last_attempt.get("results") or []
+        if results:
+            lines.extend(["| Comando | Resultado |", "| --- | --- |"])
+            for item in results:
+                command = " ".join(str(part) for part in item.get("command", []))
+                command = command.replace("|", "\\|")
+                lines.append(f"| `{command}` | {'OK' if item.get('ok') else 'FALLO'} |")
+        else:
+            lines.append("Sin verificación registrada.")
+
+        if diff.files:
+            lines.extend(["", "## Archivos", ""])
+            for name in diff.files:
+                lines.append(f"- `{name}`")
+
+        lines.extend(["", "<!-- generado por harness.py -->", ""])
+        return "\n".join(lines)
 
     # -- flujo principal ---------------------------------------------------
 
@@ -1864,6 +1982,48 @@ def run_evolve(cfg: Dict[str, Any], apply: bool = False) -> Path:
     return report
 
 
+def backfill_run_notes(cfg: Dict[str, Any]) -> Dict[str, int]:
+    """Genera notas Obsidian para trazas antiguas. Idempotente."""
+    written = skipped = 0
+    for path in sorted(RUNS_DIR.glob("*.json")):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(data, dict) or data.get("version") != 2:
+            continue
+        if data.get("outcome") in {None, "started", "dry_run"}:
+            skipped += 1
+            continue
+        args = argparse.Namespace(
+            repo=str(data.get("repo", "?")),
+            preset=data.get("preset"),
+            mode=data.get("mode"),
+            skill=str(data.get("skill", "feature-nueva")),
+            verify_cmd=[], json=False, repo_path=None, repo_name=None,
+        )
+        runner = Harness(cfg, args)
+        runner.run_id = str(data.get("run_id") or path.stem)
+        runner.trace = data
+        final = data.get("final_diff") or {}
+        diff = DiffSnapshot(
+            text="x" * int(final.get("chars") or 0),
+            hash=str(final.get("hash") or ""),
+            files=[str(name) for name in (final.get("files") or [])],
+        )
+        note_path = (runner.obsidian / "Corridas" / runner.repo_name
+                     / f"{runner.run_id}.md")
+        if note_path.exists():
+            skipped += 1
+            continue
+        runner.write_run_note(diff)
+        if note_path.exists():
+            written += 1
+        else:
+            skipped += 1
+    return {"written": written, "skipped": skipped}
+
+
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
@@ -1924,6 +2084,9 @@ def build_parser() -> argparse.ArgumentParser:
     evolve = sub.add_parser("evolve", help="Analiza trazas y propone mejoras")
     evolve.add_argument("--apply", action="store_true", help="Añade instintos de baja confianza")
 
+    backfill = sub.add_parser("backfill", help="Genera notas Obsidian para corridas antiguas")
+    backfill.add_argument("--json", action="store_true", help="Salida JSON")
+
     return parser
 
 
@@ -1942,7 +2105,7 @@ def apply_overrides(harness: Harness, args: argparse.Namespace) -> None:
 
 def main(argv: Optional[List[str]] = None) -> None:
     argv = list(sys.argv[1:] if argv is None else argv)
-    if argv and not argv[0].startswith("-") and argv[0] not in {"run", "audit", "check", "evolve"}:
+    if argv and not argv[0].startswith("-") and argv[0] not in {"run", "audit", "check", "evolve", "backfill"}:
         argv.insert(0, "run")
     elif argv and argv[0].startswith("-") and argv[0] not in {"-h", "--help"}:
         argv.insert(0, "run")
@@ -1987,6 +2150,14 @@ def main(argv: Optional[List[str]] = None) -> None:
     if args.command == "evolve":
         report = run_evolve(cfg, apply=args.apply)
         print(f"📈 Informe de evolución: {report}")
+        return
+
+    if args.command == "backfill":
+        result = backfill_run_notes(cfg)
+        if args.json:
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+        else:
+            print(f"📝 Notas nuevas: {result['written']} · omitidas: {result['skipped']}")
         return
 
     parser.print_help()
