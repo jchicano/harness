@@ -118,6 +118,11 @@ Puntos clave:
 - `--force` permite saltarse un rechazo del revisor, pero queda registrado en
   la traza (`forced: true`).
 
+Durante la ejecución se actualiza `runs/current.json` con fase, rol, modelo,
+tiempos, diff, PID, heartbeat y sesiones de OpenCode. `harness.py status`
+(con `--watch`, `--wait` o `--json`) lo expone a Orca, OpenCode o a un
+watchdog; el título de la pestaña refleja la fase cuando hay TTY.
+
 ---
 
 ## 5. Memoria e instintos

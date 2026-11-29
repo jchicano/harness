@@ -24,8 +24,10 @@ import re
 import shlex
 import shutil
 import signal
+import socket
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -86,6 +88,18 @@ def truncate(text: str, limit: int) -> str:
     return text[:limit] + f"\n... [truncado, {len(text) - limit} caracteres más]"
 
 
+def one_line(text: str, limit: int = 200) -> str:
+    """Normaliza a una sola línea y trunca con puntos suspensivos.
+
+    Las reglas de instintos y las regresiones son listas Markdown de una línea;
+    un salto de línea rompería el formato y el parseo.
+    """
+    clean = " ".join(str(text or "").split())
+    if len(clean) <= limit:
+        return clean
+    return clean[: max(0, limit - 1)].rstrip() + "…"
+
+
 def read_text(path: Path, default: str = "") -> str:
     try:
         return path.read_text(encoding="utf-8").strip()
@@ -96,6 +110,15 @@ def read_text(path: Path, default: str = "") -> str:
 def write_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
+
+
+def write_json_atomic(path: Path, data: Dict[str, Any]) -> None:
+    """Escribe JSON de forma atómica (estado en vivo leído por otros procesos)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n",
+                   encoding="utf-8")
+    os.replace(tmp, path)
 
 
 def redact(text: str) -> str:
@@ -576,7 +599,12 @@ def guardrail_agents(cfg: Dict[str, Any]) -> Dict[str, Any]:
     return agents if isinstance(agents, dict) else {}
 
 
-def build_agent_invocation(spec: Dict[str, Any], prompt: str) -> Tuple[List[str], Optional[str]]:
+def is_opencode_cli(cli: Any) -> bool:
+    return Path(str(cli)).name.startswith("opencode")
+
+
+def build_agent_invocation(spec: Dict[str, Any], prompt: str,
+                           session_id: Optional[str] = None) -> Tuple[List[str], Optional[str]]:
     cli = spec.get("cli")
     if not cli:
         raise ValueError("El agente no tiene 'cli'")
@@ -591,6 +619,8 @@ def build_agent_invocation(spec: Dict[str, Any], prompt: str) -> Tuple[List[str]
         flags.extend(["--model", str(spec["model"])])
     if spec.get("agent"):
         flags.extend(["--agent", str(spec["agent"])])
+    if session_id and is_opencode_cli(cli):
+        flags.extend(["--session", session_id])
     flags.extend(str(a) for a in spec.get("extra_args", []))
 
     if stdin_prompt:
@@ -652,13 +682,13 @@ def parse_agent_output(stdout: str, json_format: bool) -> Tuple[str, Dict[str, A
 
 
 def invoke_agent(spec: Dict[str, Any], prompt: str, repo: Path,
-                 cfg: Dict[str, Any]) -> AgentResult:
+                 cfg: Dict[str, Any], session_id: Optional[str] = None) -> AgentResult:
     cli = spec.get("cli", "")
     if not shutil.which(cli):
         return AgentResult(ok=False, error=f"CLI no instalado o no encontrado en PATH: {cli}")
 
     try:
-        cmd, stdin_text = build_agent_invocation(spec, prompt)
+        cmd, stdin_text = build_agent_invocation(spec, prompt, session_id=session_id)
     except ValueError as exc:
         return AgentResult(ok=False, error=str(exc))
 
@@ -708,6 +738,7 @@ def parse_instinct_line(line: str) -> Optional[Dict[str, Any]]:
 
 def format_instinct(score: int, seen: int, rule: str, scope: str = "") -> str:
     tag = f" [{scope}]" if scope else ""
+    rule = one_line(rule, 500)
     return f"- [confianza: {score}] [visto: {seen}]{tag} {rule} *(actualizado: {today()})*"
 
 
@@ -786,7 +817,7 @@ class Memory:
         if not lines:
             lines = ["# Instintos Aprendidos", ""]
 
-        target = rule.strip()
+        target = one_line(rule, 500)
         updated = False
         result: Dict[str, Any] = {"score": 0, "seen": 0, "rule": target}
         new_lines: List[str] = []
@@ -827,8 +858,9 @@ class Memory:
         if not path.exists():
             write_text(path, "# Registro de Regresiones\n")
         stamp = dt.datetime.now().strftime("%Y-%m-%d %H:%M")
+        summary = one_line(summary, 500)
         with path.open("a", encoding="utf-8") as handle:
-            handle.write(f"\n- **{stamp} [{self.repo}]:** {summary.strip()}\n")
+            handle.write(f"\n- **{stamp} [{self.repo}]:** {summary}\n")
 
 
 # ---------------------------------------------------------------------------
@@ -976,6 +1008,14 @@ class Harness:
             "errors": [],
             "environment": detect_environment(),
         }
+        # Estado en vivo (runs/current.json) para Orca, OpenCode o un watchdog.
+        self.live_enabled = bool(cfg.get("live_status", True))
+        self.live_data: Optional[Dict[str, Any]] = None
+        self._live_lock = threading.Lock()
+        self._heartbeat_stop = threading.Event()
+        self._heartbeat_thread: Optional[threading.Thread] = None
+        self._run_started_mono: Optional[float] = None
+        self._step_started_mono: Optional[float] = None
 
     def _new_run_id(self) -> str:
         stamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -1196,7 +1236,11 @@ class Harness:
     def call(self, role: str, prompt: str, phase: str, require_text: bool = True) -> AgentResult:
         spec = self.agents[role]
         read_only = bool(spec.get("read_only", role in {"planner", "reviewer"}))
-        before = self.current_diff().hash
+        before_diff = self.current_diff()
+        before = before_diff.hash
+        session_id = (self._new_session_id(phase)
+                      if is_opencode_cli(spec.get("cli", "")) else None)
+        self.set_phase(phase, role, session_id=session_id)
         self.log(f"… {phase}: {role} ({spec.get('cli')} / {spec.get('agent') or 'default'})")
 
         if self.args.dry_run:
@@ -1204,8 +1248,11 @@ class Harness:
             self.log(f"[dry-run] comando: {' '.join(build_agent_invocation(spec, '<prompt>')[0])}")
             return AgentResult(ok=True, text="[dry-run]", duration_s=0.0)
 
-        res = invoke_agent(spec, prompt, self.repo_path, self.cfg)
-        after = self.current_diff().hash
+        res = invoke_agent(spec, prompt, self.repo_path, self.cfg, session_id=session_id)
+        after_diff = self.current_diff()
+        after = after_diff.hash
+        self.update_live_diff(after_diff)
+        self.update_live_session(phase, res.session_id or session_id)
         if read_only and before != after:
             res.ok = False
             res.error = "El agente de solo lectura modificó el repositorio; ejecución abortada."
@@ -1360,9 +1407,11 @@ class Harness:
 
         last_logs = ""
         for attempt in range(retries + 1):
+            self.set_phase(f"verify_{attempt + 1}")
             self.log(f"🧪 Verificación (intento {attempt + 1}/{retries + 1})…")
             ok, results = run_verification(self.repo_path, all_commands, timeout)
             diff = self.current_diff()
+            self.update_live_diff(diff)
             findings = scan_diff(diff.text, self.cfg, diff.files, repo_cfg)
             blocking = blocking_findings(findings, self.cfg)
             if blocking:
@@ -1408,10 +1457,10 @@ class Harness:
         )
         if verdict:
             for finding in verdict.findings:
-                issue = str(finding.get("issue", "")).strip()
+                issue = one_line(str(finding.get("issue", "")), 200)
                 if issue:
                     self.memory.record_instinct(
-                        f"En '{self.args.skill}', revisar antes de cerrar: {truncate(issue, 140)}",
+                        f"En '{self.args.skill}', revisar antes de cerrar: {issue}",
                         delta=1, scope="project",
                     )
         self.trace["outcome"] = "success"
@@ -1472,6 +1521,11 @@ class Harness:
             self.log(f"   Traza: {summary['trace']}")
             if error:
                 self.log(f"   Motivo: {truncate(error, 1500)}")
+        outcome = str(self.trace.get("outcome", "unknown"))
+        if outcome != "dry_run":
+            self.stop_live_status(
+                "done" if outcome == "success" else "failed", outcome, error,
+            )
         self.release_lock()
         raise SystemExit(code)
 
@@ -1483,6 +1537,152 @@ class Harness:
         except OSError:
             pass
         self.lock_handle = None
+
+    # -- estado en vivo ----------------------------------------------------
+
+    def start_live_status(self) -> None:
+        if not self.live_enabled:
+            return
+        self._run_started_mono = time.monotonic()
+        self._step_started_mono = None
+        self.live_data = {
+            "schema": 1,
+            "run_id": self.run_id,
+            "repo": self.repo_name,
+            "repo_path": str(self.repo_path),
+            "skill": self.args.skill,
+            "preset": self.preset_name,
+            "mode": self.mode,
+            "phase": "starting",
+            "role": None,
+            "model": None,
+            "agent": None,
+            "status": "running",
+            "outcome": None,
+            "started_at": self.trace.get("started_at"),
+            "step_started_at": None,
+            "finished_at": None,
+            "updated_at": now_iso(),
+            "elapsed_s": 0.0,
+            "step_elapsed_s": None,
+            "diff": {"files": 0, "chars": 0},
+            "sessions": {},
+            "last_session_id": None,
+            "worktree": (self.trace.get("worktree") or {}).get("path"),
+            "pid": os.getpid(),
+            "host": socket.gethostname(),
+            "error": "",
+        }
+        self._write_live()
+        interval = max(2, min(60, int(self.cfg.get("live_status_heartbeat_s", 10))))
+        self._heartbeat_thread = threading.Thread(
+            target=self._heartbeat_loop, args=(interval,),
+            name=f"harness-heartbeat-{self.run_id}", daemon=True,
+        )
+        self._heartbeat_thread.start()
+        self._set_terminal_title(f"harness · {self.repo_name} · starting")
+
+    def _heartbeat_loop(self, interval: int) -> None:
+        while not self._heartbeat_stop.wait(interval):
+            try:
+                self._write_live()
+            except OSError:
+                pass
+
+    def _write_live(self) -> None:
+        if not self.live_data or not self.live_enabled:
+            return
+        with self._live_lock:
+            self.live_data["updated_at"] = now_iso()
+            if self._run_started_mono is not None:
+                self.live_data["elapsed_s"] = round(
+                    time.monotonic() - self._run_started_mono, 1
+                )
+            if self._step_started_mono is not None:
+                self.live_data["step_elapsed_s"] = round(
+                    time.monotonic() - self._step_started_mono, 1
+                )
+            data = copy.deepcopy(self.live_data)
+        write_json_atomic(RUNS_DIR / "current.json", data)
+
+    def _update_live(self, **fields: Any) -> None:
+        if not self.live_data:
+            return
+        with self._live_lock:
+            self.live_data.update(fields)
+        self._write_live()
+
+    def set_phase(self, phase: str, role: Optional[str] = None,
+                  session_id: Optional[str] = None) -> None:
+        if not self.live_data:
+            return
+        self._step_started_mono = time.monotonic()
+        spec = self.agents.get(role or "", {})
+        if session_id:
+            with self._live_lock:
+                sessions = dict(self.live_data.get("sessions") or {})
+                sessions[phase] = session_id
+                self.live_data["sessions"] = sessions
+                self.live_data["last_session_id"] = session_id
+        self._update_live(
+            phase=phase,
+            role=role,
+            model=spec.get("model"),
+            agent=spec.get("agent"),
+            step_started_at=now_iso(),
+            step_elapsed_s=0.0,
+        )
+        suffix = f" · {phase}" if phase else ""
+        self._set_terminal_title(f"harness · {self.repo_name}{suffix}")
+
+    def _new_session_id(self, phase: str) -> str:
+        seed = hashlib.sha1(f"{self.run_id}:{phase}".encode("utf-8")).hexdigest()[:24]
+        return f"ses_h{seed}"
+
+    def update_live_diff(self, diff: DiffSnapshot) -> None:
+        self._update_live(diff={"files": len(diff.files), "chars": len(diff.text)})
+
+    def update_live_session(self, phase: str, session_id: Optional[str]) -> None:
+        if not self.live_data or not session_id:
+            return
+        with self._live_lock:
+            sessions = dict(self.live_data.get("sessions") or {})
+            sessions[phase] = session_id
+            self.live_data["sessions"] = sessions
+            self.live_data["last_session_id"] = session_id
+        self._write_live()
+
+    def stop_live_status(self, status: str, outcome: str, error: str = "") -> None:
+        if not self.live_data:
+            return
+        self._heartbeat_stop.set()
+        thread = self._heartbeat_thread
+        if thread and thread.is_alive():
+            thread.join(timeout=1)
+        self._step_started_mono = None
+        self._update_live(
+            status=status,
+            outcome=outcome,
+            phase="done" if status == "done" else "failed",
+            finished_at=now_iso(),
+            error=redact(one_line(error, 500)) if error else "",
+        )
+        icon = "✅" if outcome == "success" else "❌"
+        self._set_terminal_title(f"{icon} harness · {self.repo_name} · {outcome}")
+
+    def _set_terminal_title(self, title: str) -> None:
+        """Actualiza el título de la pestaña vía OSC 0 (funciona en Orca,
+        Terminal.app, iTerm, Ghostty…). Si stderr no es un TTY, no hace nada."""
+        if not self.cfg.get("terminal_title", True):
+            return
+        if not sys.stderr.isatty():
+            return
+        clean = re.sub(r"[\x00-\x1f\x7f]", "", one_line(title, 80))
+        try:
+            sys.stderr.write(f"\033]0;{clean}\007")
+            sys.stderr.flush()
+        except OSError:
+            pass
 
     def save_trace(self, diff: DiffSnapshot) -> None:
         if self.saved:
@@ -1551,6 +1751,11 @@ class Harness:
                         else "no ejecutada" if not verdict else "no aprobada")
         verify_state = ("OK" if verified
                         else "no ejecutada" if not attempts else "fallida")
+        last_session = next(
+            (str(step.get("session_id")) for step in reversed(self.trace.get("steps", []))
+             if step.get("session_id")),
+            "",
+        )
 
         def quote(value: Any) -> str:
             return json.dumps(str(value), ensure_ascii=False)
@@ -1587,6 +1792,7 @@ class Harness:
             f"**Modo:** `{self.mode}`",
             f"- **Diff:** {len(diff.files)} archivo(s), {len(diff.text)} caracteres",
             f"- **Traza:** `runs/{self.run_id}.json`",
+            *([f"- **Sesión OpenCode:** `{last_session}`"] if last_session else []),
             "",
             "## Resumen del revisor",
             "",
@@ -1653,6 +1859,7 @@ class Harness:
             self.finish(code=0)
             return
 
+        self.start_live_status()
         plan = ""
         if self.mode != "quick":
             res = self.call("planner", self.plan_prompt(), "plan")
@@ -1886,6 +2093,7 @@ def run_evolve(cfg: Dict[str, Any], apply: bool = False) -> Path:
     presets: Dict[str, Dict[str, int]] = {}
     failed_phases: Dict[str, int] = {}
     durations: List[float] = []
+    durations_by_preset: Dict[str, List[float]] = {}
 
     for trace in analyzed:
         outcome = str(trace.get("outcome", "unknown"))
@@ -1903,6 +2111,7 @@ def run_evolve(cfg: Dict[str, Any], apply: bool = False) -> Path:
                     failed_phases[phase] = failed_phases.get(phase, 0) + 1
         if isinstance(trace.get("duration_s"), (int, float)):
             durations.append(float(trace["duration_s"]))
+            durations_by_preset.setdefault(preset, []).append(float(trace["duration_s"]))
 
     proposals: List[Dict[str, str]] = []
     success = outcomes.get("success", 0)
@@ -1935,10 +2144,21 @@ def run_evolve(cfg: Dict[str, Any], apply: bool = False) -> Path:
                 "detail": f"{stats['ok']}/{stats['total']} éxitos. Compara coste/calidad con el resto.",
             })
     if durations:
+        average = round(sum(durations) / len(durations), 1)
+        detail = f"{average}s por ejecución."
+        averages = {name: sum(values) / len(values)
+                    for name, values in durations_by_preset.items() if values}
+        if len(averages) > 1:
+            fastest = min(averages, key=averages.get)
+            detail += (f" El preset más rápido es '{fastest}' "
+                       f"({round(averages[fastest], 1)}s).")
+        else:
+            detail += (" Revisa si el modelo se atasca en tareas largas "
+                       "antes de subir el timeout.")
         proposals.append({
             "kind": "cost",
             "title": "Duración media",
-            "detail": f"{round(sum(durations) / len(durations), 1)}s por ejecución. Si es alta, prueba el preset eco.",
+            "detail": detail,
         })
     if not proposals:
         proposals.append({
@@ -2025,6 +2245,176 @@ def backfill_run_notes(cfg: Dict[str, Any]) -> Dict[str, int]:
 
 
 # ---------------------------------------------------------------------------
+# Estado en vivo
+# ---------------------------------------------------------------------------
+
+def read_live_status() -> Optional[Dict[str, Any]]:
+    path = RUNS_DIR / "current.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _parse_iso(value: Any) -> Optional[dt.datetime]:
+    try:
+        parsed = dt.datetime.fromisoformat(str(value))
+    except (TypeError, ValueError):
+        return None
+    return parsed.astimezone() if parsed.tzinfo is None else parsed
+
+
+def _pid_alive(pid: Any) -> Optional[bool]:
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return False
+    except (PermissionError, OSError, TypeError, ValueError, OverflowError):
+        return None
+    return True
+
+
+def live_snapshot(data: Optional[Dict[str, Any]], cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """Añade edad, salud del proceso y estado terminal al JSON en vivo."""
+    if not data:
+        return {
+            "status": "idle", "dead": False, "stale": False,
+            "age_s": None, "terminal": True, "data": None,
+        }
+    now = dt.datetime.now().astimezone()
+    updated = _parse_iso(data.get("updated_at"))
+    age = round((now - updated).total_seconds(), 1) if updated else None
+    same_host = str(data.get("host", "")) == socket.gethostname()
+    alive = _pid_alive(data.get("pid")) if same_host else None
+    status = str(data.get("status", "unknown"))
+    stale_after = float(cfg.get("live_status_stale_s", 90))
+    stale = status == "running" and (age is not None and age > stale_after)
+    dead = status == "running" and alive is False
+    return {
+        "status": status,
+        "dead": dead,
+        "stale": stale,
+        "age_s": age,
+        "alive": alive,
+        "same_host": same_host,
+        "terminal": status != "running" or dead,
+        "data": data,
+    }
+
+
+def _fmt_duration(seconds: Any) -> str:
+    if not isinstance(seconds, (int, float)):
+        return "?"
+    total = int(seconds)
+    if total < 60:
+        return f"{total}s"
+    minutes, secs = divmod(total, 60)
+    if minutes < 60:
+        return f"{minutes}m {secs:02d}s"
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours}h {minutes:02d}m"
+
+
+def _fmt_chars(count: Any) -> str:
+    if not isinstance(count, (int, float)):
+        return "?"
+    if count < 2048:
+        return f"{int(count)} caracteres"
+    return f"{count / 1024:.1f} KB"
+
+
+def format_live_status(snapshot: Dict[str, Any]) -> str:
+    if snapshot["status"] == "idle":
+        return ("⚪ No hay ninguna corrida registrada todavía.\n"
+                "   Se creará runs/current.json al iniciar la próxima.")
+
+    data = snapshot["data"] or {}
+    status = snapshot["status"]
+    icon = {"running": "🔄", "done": "✅", "failed": "❌"}.get(status, "❔")
+    header = (f"{icon} harness · {data.get('repo', '?')} · "
+              f"{data.get('preset', '?')} · {status}")
+    if status == "running":
+        header += f" · {_fmt_duration(data.get('elapsed_s'))}"
+    lines = [header]
+
+    if status == "running":
+        role = data.get("role")
+        model = data.get("model")
+        suffix = " · ".join(part for part in (
+            str(role) if role else "", str(model) if model else "",
+        ) if part)
+        phase = data.get("phase", "?")
+        step = _fmt_duration(data.get("step_elapsed_s"))
+        lines.append(f"   Fase: {phase}" + (f" ({suffix})" if suffix else "") +
+                     f" · {step}")
+        diff = data.get("diff") or {}
+        if diff:
+            lines.append(f"   Diff: {diff.get('files', 0)} archivo(s) · "
+                         f"{_fmt_chars(diff.get('chars', 0))}")
+        age = data.get("age_s", snapshot.get("age_s"))
+        if snapshot.get("dead"):
+            lines.append(f"   ⚠️  El proceso PID {data.get('pid')} ya no existe; "
+                         "estado huérfano.")
+        elif snapshot.get("stale"):
+            lines.append(f"   ⚠️  Sin heartbeat desde hace {_fmt_duration(age)}.")
+        else:
+            lines.append(f"   Heartbeat: hace {_fmt_duration(age)} · "
+                         f"PID {data.get('pid')} vivo")
+        if data.get("last_session_id"):
+            session = data["last_session_id"]
+            phases = [name for name, value in (data.get("sessions") or {}).items()
+                      if value == session]
+            label = f" ({phases[-1]})" if phases else ""
+            lines.append(f"   Última sesión OpenCode{label}: {session}")
+    else:
+        lines.append(f"   Resultado: {data.get('outcome', '?')} · "
+                     f"{_fmt_duration(data.get('elapsed_s'))}")
+        if data.get("error"):
+            lines.append(f"   Motivo: {truncate(str(data['error']), 300)}")
+        if data.get("last_session_id"):
+            session = data["last_session_id"]
+            phases = [name for name, value in (data.get("sessions") or {}).items()
+                      if value == session]
+            label = f" ({phases[-1]})" if phases else ""
+            lines.append(f"   Última sesión OpenCode{label}: {session}")
+
+    if data.get("worktree"):
+        lines.append(f"   Worktree: {data['worktree']}")
+    if data.get("run_id"):
+        lines.append(f"   Traza: runs/{data['run_id']}.json")
+    return "\n".join(lines)
+
+
+def run_status(cfg: Dict[str, Any], args: argparse.Namespace) -> int:
+    interval = max(0.5, float(getattr(args, "interval", 2.0)))
+    while True:
+        snapshot = live_snapshot(read_live_status(), cfg)
+        if args.json:
+            print(json.dumps(snapshot, ensure_ascii=False))
+        elif getattr(args, "watch", False):
+            if sys.stdout.isatty():
+                print("\033[2J\033[H", end="")
+            print(format_live_status(snapshot))
+        elif not getattr(args, "wait", False):
+            print(format_live_status(snapshot))
+
+        if not (getattr(args, "watch", False) or getattr(args, "wait", False)):
+            return 0
+        if snapshot["terminal"]:
+            if getattr(args, "wait", False) and not args.json:
+                print(format_live_status(snapshot))
+            if snapshot["status"] == "idle":
+                return 4
+            if snapshot["status"] == "done":
+                return 0
+            if snapshot["status"] == "failed":
+                return 1
+            return 3
+        time.sleep(interval)
+
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
@@ -2087,6 +2477,15 @@ def build_parser() -> argparse.ArgumentParser:
     backfill = sub.add_parser("backfill", help="Genera notas Obsidian para corridas antiguas")
     backfill.add_argument("--json", action="store_true", help="Salida JSON")
 
+    status = sub.add_parser("status", help="Muestra el estado de la corrida en curso")
+    status.add_argument("--json", action="store_true", help="Salida JSON")
+    status.add_argument("--watch", action="store_true",
+                        help="Redibuja cada intervalo hasta que la corrida termine")
+    status.add_argument("--wait", action="store_true",
+                        help="Espera en silencio; sale 0 si éxito, 1 si fallo")
+    status.add_argument("--interval", type=float, default=2.0,
+                        help="Segundos entre sondeos (por defecto 2)")
+
     return parser
 
 
@@ -2105,7 +2504,7 @@ def apply_overrides(harness: Harness, args: argparse.Namespace) -> None:
 
 def main(argv: Optional[List[str]] = None) -> None:
     argv = list(sys.argv[1:] if argv is None else argv)
-    if argv and not argv[0].startswith("-") and argv[0] not in {"run", "audit", "check", "evolve", "backfill"}:
+    if argv and not argv[0].startswith("-") and argv[0] not in {"run", "audit", "check", "evolve", "backfill", "status"}:
         argv.insert(0, "run")
     elif argv and argv[0].startswith("-") and argv[0] not in {"-h", "--help"}:
         argv.insert(0, "run")
@@ -2159,6 +2558,9 @@ def main(argv: Optional[List[str]] = None) -> None:
         else:
             print(f"📝 Notas nuevas: {result['written']} · omitidas: {result['skipped']}")
         return
+
+    if args.command == "status":
+        raise SystemExit(run_status(cfg, args))
 
     parser.print_help()
 

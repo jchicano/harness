@@ -5,14 +5,21 @@
   "default_preset": "eco",
   "default_mode": "standard",
   "max_verify_retries": 2,
-  "max_review_rounds": 1,
+  "max_review_rounds": 2,
   "require_clean_tree": true,
   "trace_redaction": true,
   "obsidian_run_notes": true,
-  "max_diff_chars": 60000,
+  "live_status": true,
+  "live_status_heartbeat_s": 10,
+  "live_status_stale_s": 90,
+  "terminal_title": true,
+  "max_diff_chars": 120000,
   "max_file_bytes": 262144,
   "command_timeout": 300,
-  "blocking_severities": ["high", "medium"],
+  "blocking_severities": [
+    "high",
+    "medium"
+  ],
   "ignore_dirs": [
     ".git",
     "node_modules",
@@ -32,7 +39,11 @@
     "base": {
       "builder": {
         "cli": "opencode",
-        "args_template": ["run", "--format", "json"],
+        "args_template": [
+          "run",
+          "--format",
+          "json"
+        ],
         "stdin_prompt": true,
         "agent": "harness-builder",
         "model": "opencode-go/deepseek-v4.1-flash",
@@ -41,7 +52,11 @@
       },
       "planner": {
         "cli": "opencode",
-        "args_template": ["run", "--format", "json"],
+        "args_template": [
+          "run",
+          "--format",
+          "json"
+        ],
         "stdin_prompt": true,
         "agent": "harness-planner",
         "model": "opencode-go/deepseek-v4.1-flash",
@@ -50,7 +65,11 @@
       },
       "reviewer": {
         "cli": "opencode",
-        "args_template": ["run", "--format", "json"],
+        "args_template": [
+          "run",
+          "--format",
+          "json"
+        ],
         "stdin_prompt": true,
         "agent": "harness-reviewer",
         "model": "opencode-go/glm-5.3-flash",
@@ -59,14 +78,19 @@
       }
     },
     "eco": {
-      "extends": "base"
+      "extends": "base",
+      "builder": {
+        "timeout": 1200
+      }
     },
     "deep": {
       "extends": "base",
       "builder": {
         "model": "opencode-go/deepseek-v4-pro",
         "timeout": 900,
-        "extra_args": ["--thinking"]
+        "extra_args": [
+          "--thinking"
+        ]
       },
       "planner": {
         "model": "opencode-go/deepseek-v4-pro",
@@ -81,7 +105,10 @@
       "extends": "base",
       "builder": {
         "cli": "pi",
-        "args_template": ["--prompt", "{prompt}"],
+        "args_template": [
+          "--prompt",
+          "{prompt}"
+        ],
         "stdin_prompt": false,
         "agent": null,
         "model": null,
@@ -90,7 +117,10 @@
       },
       "planner": {
         "cli": "pi",
-        "args_template": ["--prompt", "{prompt}"],
+        "args_template": [
+          "--prompt",
+          "{prompt}"
+        ],
         "stdin_prompt": false,
         "agent": null,
         "model": null,
@@ -99,7 +129,10 @@
       },
       "reviewer": {
         "cli": "pi",
-        "args_template": ["--prompt", "{prompt}"],
+        "args_template": [
+          "--prompt",
+          "{prompt}"
+        ],
         "stdin_prompt": false,
         "agent": null,
         "model": null,
@@ -118,34 +151,129 @@
   "repos": {
     "harness": {
       "verify_commands": [
-        ["python3", "-m", "unittest", "discover", "-s", "tests", "-v"]
+        [
+          "python3",
+          "-m",
+          "unittest",
+          "discover",
+          "-s",
+          "tests",
+          "-v"
+        ]
       ],
       "eval_commands": [
-        ["python3", "harness.py", "check"]
+        [
+          "python3",
+          "harness.py",
+          "check"
+        ]
       ],
-      "protected_paths": ["config.json", "harness.py", "setup.sh"]
+      "protected_paths": [
+        "config.json",
+        "harness.py",
+        "setup.sh"
+      ]
     },
     "harness-sandbox": {
       "verify_commands": [
-        ["python3", "-m", "unittest", "discover", "-s", "tests", "-v"]
+        [
+          "python3",
+          "-m",
+          "unittest",
+          "discover",
+          "-s",
+          "tests",
+          "-v"
+        ]
       ],
       "eval_commands": [
-        ["python3", "-c", "from slugify import slugify; assert slugify('  Hola Mundo  ') == 'hola-mundo'"]
+        [
+          "python3",
+          "-c",
+          "from slugify import slugify; assert slugify('  Hola Mundo  ') == 'hola-mundo'"
+        ]
       ],
-      "protected_paths": ["README.md"]
+      "protected_paths": [
+        "README.md"
+      ]
     },
     "repo1": {
       "verify_commands": [
-        ["pytest", "-q"]
+        [
+          "pytest",
+          "-q"
+        ]
       ],
       "eval_commands": []
     },
     "repo2": {
       "verify_commands": [
-        ["npm", "run", "lint"],
-        ["npm", "test", "--", "--watchAll=false"]
+        [
+          "npm",
+          "run",
+          "lint"
+        ],
+        [
+          "npm",
+          "test",
+          "--",
+          "--watchAll=false"
+        ]
       ],
       "eval_commands": []
+    },
+    "home-dashboard": {
+      "verify_commands": [
+        [
+          "npm",
+          "run",
+          "typecheck"
+        ],
+        [
+          "npm",
+          "test"
+        ],
+        [
+          "npm",
+          "run",
+          "build"
+        ]
+      ],
+      "eval_commands": [
+        [
+          "node",
+          "-e",
+          "const fs=require('node:fs');const html=fs.readFileSync('dist/index.html','utf8');if(!html.includes('id=\"app\"'))process.exit(1);if(!fs.existsSync('dist/models/demo.glb'))process.exit(1)"
+        ]
+      ]
+    },
+    "lander": {
+      "verify_commands": [
+        [
+          "npm",
+          "run",
+          "typecheck"
+        ],
+        [
+          "npm",
+          "test"
+        ],
+        [
+          "npm",
+          "run",
+          "build"
+        ]
+      ],
+      "eval_commands": [
+        [
+          "node",
+          "-e",
+          "const fs=require('node:fs');const html=fs.readFileSync('dist/index.html','utf8');if(!html.includes('id=\"app\"'))process.exit(1)"
+        ]
+      ],
+      "protected_paths": [
+        "LICENSE"
+      ]
     }
   },
   "blocked_patterns": [

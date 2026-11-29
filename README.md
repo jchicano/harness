@@ -89,6 +89,11 @@ python3 harness.py mi-repo --dry-run
 
 # Forzar la aprobación de guardrails (main/master, árbol sucio, automejora).
 python3 harness.py mi-repo --yes
+
+# Ver la corrida en curso, refrescarla o esperar a que termine.
+python3 harness.py status
+python3 harness.py status --watch
+python3 harness.py status --wait
 ```
 
 ### Flags útiles
@@ -119,7 +124,7 @@ python3 harness.py mi-repo --yes
 
 El harness detecta el contexto de Orca (versión, workspace, terminal) y lo
 registra en `environment.orca` dentro de la traza. No necesita el ADE para
-funcionar, pero se integra con él de dos formas.
+funcionar, pero se integra con él de varias formas.
 
 **Worktrees gestionados por Orca.** Dentro del ADE, `--worktree <nombre>` usa
 Orca por defecto si el repo está registrado como proyecto:
@@ -144,6 +149,47 @@ python3 harness.py --repo-path /Users/mac/orca/workspaces/mi-repo/fix-login \
 `--repo-name` decide qué meta, reglas, instintos y `verify_commands` se usan.
 Si se omite, en un layout `.../orca/workspaces/<repo>/<worktree>` se toma
 `<repo>`; en cualquier otro caso, el nombre de la carpeta.
+
+---
+
+## Estado en vivo (Orca, OpenCode, watchdog)
+
+Cada corrida real actualiza `runs/current.json` (ignorado por git) con la
+fase, el rol, el modelo, los tiempos, el tamaño del diff, el PID, un heartbeat
+y las sesiones de OpenCode. Cualquier terminal o agente puede leerlo:
+
+```bash
+python3 harness.py status          # una foto del estado
+python3 harness.py status --watch  # refresco continuo (ideal en una pestaña)
+python3 harness.py status --wait   # espera en silencio; sale 0/1/3
+python3 harness.py status --json   # para agentes y scripts
+```
+
+- Fases visibles: `plan`, `build`, `review_1`, `refine_1`, `verify_1`,
+  `fix_1`, `final_review`.
+- Si el proceso muere, el estado lo detecta por PID y `--wait` sale **3**; si
+  el heartbeat se queda atrás, avisa de posible parón.
+- `--wait` es el watchdog perfecto: sale **0** si la corrida tuvo éxito, **1**
+  si falló y **3** si quedó huérfana.
+- Dentro de Orca o de cualquier terminal, el título de la pestaña cambia a
+  `harness · repo · fase` y termina en `✅`/`❌` (OSC; requiere TTY).
+- La sesión de OpenCode de cada fase queda registrada (`ses_...`): puedes
+  inspeccionarla o retomarla desde OpenCode. Un agente puede responder “cómo
+  va” ejecutando `status --json` sin necesidad de TTY.
+
+Ejemplo de watchdog con aviso de macOS:
+
+```bash
+python3 harness.py status --wait \
+  && osascript -e 'display notification "Harness terminado" with title "✅"'
+```
+
+Se puede ajustar en `config.json`:
+
+- `live_status`: activa/desactiva `runs/current.json`.
+- `live_status_heartbeat_s`: cada cuántos segundos late (10 por defecto).
+- `live_status_stale_s`: cuándo avisar de heartbeat perdido (90 por defecto).
+- `terminal_title`: actualizar el título de la pestaña (OSC).
 
 ---
 

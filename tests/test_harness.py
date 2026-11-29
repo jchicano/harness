@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import datetime as dt
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -307,6 +308,18 @@ class AgentOutputTests(unittest.TestCase):
         self.assertEqual(cmd, ["x", "run", "hola"])
         self.assertIsNone(stdin_text)
 
+    def test_session_id_added_for_opencode(self):
+        spec = {"cli": "opencode", "args_template": ["run", "--format", "json"],
+                "stdin_prompt": False}
+        cmd, _ = harness.build_agent_invocation(spec, "hola", session_id="ses_h123")
+        self.assertEqual(cmd[cmd.index("--session") + 1], "ses_h123")
+        self.assertEqual(cmd[-1], "hola")
+
+    def test_session_id_ignored_for_other_clis(self):
+        spec = {"cli": "pi", "args_template": ["--prompt", "{prompt}"]}
+        cmd, _ = harness.build_agent_invocation(spec, "hola", session_id="ses_h123")
+        self.assertNotIn("--session", cmd)
+
 
 class InstinctTests(unittest.TestCase):
     def test_parse_and_format_roundtrip(self):
@@ -326,6 +339,23 @@ class InstinctTests(unittest.TestCase):
             self.assertEqual(first["score"], 4)
             self.assertEqual(second["score"], 5)
             self.assertEqual(second["seen"], 2)
+
+    def test_multiline_rule_stays_one_line(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            memory = harness.Memory(Path(tmp), "repo1", {})
+            memory.record_instinct("primera línea\nsegunda línea\n\ntercera", delta=0)
+            path = Path(tmp) / "Proyectos" / "repo1" / "instintos.md"
+            lines = [line for line in path.read_text(encoding="utf-8").splitlines()
+                     if line.strip()]
+            self.assertEqual(len(lines), 2)
+            self.assertTrue(lines[-1].startswith("- [confianza:"))
+            self.assertIn("primera línea segunda línea tercera", lines[-1])
+
+    def test_one_line_truncates_without_newlines(self):
+        text = harness.one_line("a\nb " + "x" * 300, 20)
+        self.assertNotIn("\n", text)
+        self.assertTrue(text.endswith("…"))
+        self.assertLessEqual(len(text), 20)
 
     def test_promotion_is_scoped_to_repo(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -503,6 +533,27 @@ class EvolveTests(unittest.TestCase):
             content = report.read_text(encoding="utf-8")
             self.assertIn("Trazas analizadas: 1 (+3 dry-run excluidas)", content)
             self.assertNotIn("Tasa de éxito baja", content)
+            self.assertNotIn("prueba el preset eco", content)
+
+    def test_evolve_names_fastest_preset(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runs = Path(tmp)
+            base = {"version": 2, "repo": "repo1", "skill": "bugfix",
+                    "outcome": "success", "steps": []}
+            (runs / "eco.json").write_text(json.dumps(
+                {**base, "run_id": "eco", "preset": "eco", "duration_s": 10.0}
+            ), encoding="utf-8")
+            (runs / "deep.json").write_text(json.dumps(
+                {**base, "run_id": "deep", "preset": "deep", "duration_s": 30.0}
+            ), encoding="utf-8")
+            original = harness.RUNS_DIR
+            harness.RUNS_DIR = runs
+            try:
+                report = harness.run_evolve({}, apply=False)
+            finally:
+                harness.RUNS_DIR = original
+            content = report.read_text(encoding="utf-8")
+            self.assertIn("El preset más rápido es 'eco' (10.0s)", content)
 
     def test_evolve_apply_writes_low_confidence_instincts(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -536,6 +587,11 @@ class RunNoteTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
+        original_runs, original_lock = harness.RUNS_DIR, harness.LOCK_PATH
+        harness.RUNS_DIR = root / "runs"
+        harness.LOCK_PATH = harness.RUNS_DIR / ".lock"
+        self.addCleanup(lambda: setattr(harness, "RUNS_DIR", original_runs))
+        self.addCleanup(lambda: setattr(harness, "LOCK_PATH", original_lock))
         cfg = {
             "base_projects": str(root / "projects"),
             "obsidian_harness_dir": str(root / "vault"),
@@ -543,6 +599,7 @@ class RunNoteTests(unittest.TestCase):
             "default_mode": "standard",
             "obsidian_run_notes": enabled,
             "trace_redaction": True,
+            "terminal_title": False,
             "presets": {
                 "base": {"builder": {"cli": "opencode"}},
                 "eco": {"extends": "base"},
@@ -633,6 +690,133 @@ class RunNoteTests(unittest.TestCase):
         self.assertTrue((root / "vault" / "Corridas" / "demo" / "r1.md").exists())
         self.assertFalse((root / "vault" / "Corridas" / "demo" / "r2.md").exists())
 
+    def test_record_success_keeps_findings_on_one_line(self):
+        runner, root, diff = self._runner()
+        runner.finish = lambda code=0: None
+        verdict = harness.Verdict(
+            approved=True, summary="ok",
+            findings=[{"issue": "línea uno\nlínea dos " + "x" * 300}],
+            raw="", parsed=True,
+        )
+        runner.record_success(verdict)
+        path = root / "vault" / "Proyectos" / "demo" / "instintos.md"
+        content = path.read_text(encoding="utf-8")
+        self.assertNotIn("\n... [truncado", content)
+        for line in content.splitlines():
+            if line.strip():
+                self.assertTrue(line.startswith("#") or line.startswith("- [confianza:"))
+
+
+class LiveStatusTests(unittest.TestCase):
+    def _runner(self, root):
+        import argparse
+
+        cfg = {
+            "base_projects": str(root / "projects"),
+            "obsidian_harness_dir": str(root / "vault"),
+            "default_preset": "eco",
+            "default_mode": "standard",
+            "live_status": True,
+            "terminal_title": False,
+            "presets": {
+                "base": {
+                    "builder": {"cli": "opencode", "model": "m"},
+                    "planner": {"cli": "opencode", "model": "m"},
+                },
+                "eco": {"extends": "base"},
+            },
+            "model_profiles": {},
+            "repos": {},
+        }
+        args = argparse.Namespace(
+            repo="demo", preset="eco", mode="standard", skill="feature-nueva",
+            verify_cmd=[], json=False, repo_path=None, repo_name=None,
+        )
+        return harness.Harness(cfg, args)
+
+    def _patched_runs(self, root):
+        original_runs, original_lock = harness.RUNS_DIR, harness.LOCK_PATH
+        harness.RUNS_DIR = root / "runs"
+        harness.LOCK_PATH = harness.RUNS_DIR / ".lock"
+        self.addCleanup(lambda: setattr(harness, "RUNS_DIR", original_runs))
+        self.addCleanup(lambda: setattr(harness, "LOCK_PATH", original_lock))
+        return root / "runs"
+
+    def test_lifecycle_writes_current_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runs = self._patched_runs(root)
+            runner = self._runner(root)
+            self.addCleanup(runner._heartbeat_stop.set)
+            runner.start_live_status()
+            runner.set_phase("plan", "planner")
+            runner.update_live_diff(harness.DiffSnapshot("x" * 10, "h", ["a.py"]))
+            runner.update_live_session("plan", "ses_test")
+
+            data = json.loads((runs / "current.json").read_text(encoding="utf-8"))
+            self.assertEqual(data["status"], "running")
+            self.assertEqual(data["phase"], "plan")
+            self.assertEqual(data["role"], "planner")
+            self.assertEqual(data["model"], "m")
+            self.assertEqual(data["diff"]["files"], 1)
+            self.assertEqual(data["sessions"]["plan"], "ses_test")
+
+            runner.stop_live_status("done", "success")
+            data = json.loads((runs / "current.json").read_text(encoding="utf-8"))
+            self.assertEqual(data["status"], "done")
+            self.assertEqual(data["outcome"], "success")
+            self.assertTrue(data["finished_at"])
+            self.assertFalse(runner._heartbeat_thread.is_alive())
+
+    def _running_data(self, **extra):
+        data = {
+            "repo": "lander", "preset": "deep", "status": "running",
+            "phase": "review_1", "role": "reviewer", "model": "m",
+            "elapsed_s": 1142, "step_elapsed_s": 240,
+            "diff": {"files": 9, "chars": 65000},
+            "updated_at": harness.now_iso(), "pid": os.getpid(),
+            "host": harness.socket.gethostname(),
+            "last_session_id": "ses_x", "run_id": "r1",
+        }
+        data.update(extra)
+        return data
+
+    def test_format_running(self):
+        snapshot = harness.live_snapshot(self._running_data(), {})
+        text = harness.format_live_status(snapshot)
+        self.assertIn("🔄", text)
+        self.assertIn("review_1", text)
+        self.assertIn("9 archivo", text)
+        self.assertIn("ses_x", text)
+        self.assertIn("19m 02s", text)
+
+    def test_format_finished(self):
+        data = self._running_data(status="done", outcome="success")
+        text = harness.format_live_status(harness.live_snapshot(data, {}))
+        self.assertIn("✅", text)
+        self.assertIn("success", text)
+
+    def test_stale_and_dead_process(self):
+        old = (dt.datetime.now().astimezone()
+               - dt.timedelta(seconds=300)).isoformat(timespec="seconds")
+        snapshot = harness.live_snapshot(
+            self._running_data(updated_at=old), {},
+        )
+        self.assertTrue(snapshot["stale"])
+        self.assertIn("Sin heartbeat", harness.format_live_status(snapshot))
+
+        snapshot = harness.live_snapshot(
+            self._running_data(pid=2 ** 31 - 1), {},
+        )
+        self.assertTrue(snapshot["dead"])
+        self.assertTrue(snapshot["terminal"])
+        self.assertIn("ya no existe", harness.format_live_status(snapshot))
+
+    def test_idle_message(self):
+        snapshot = harness.live_snapshot(None, {})
+        self.assertEqual(snapshot["status"], "idle")
+        self.assertIn("No hay ninguna corrida", harness.format_live_status(snapshot))
+
 
 class IntegrationTests(unittest.TestCase):
     """Flujo completo con un CLI falso: sin red ni modelos reales."""
@@ -703,6 +887,7 @@ class IntegrationTests(unittest.TestCase):
             "max_review_rounds": max_review_rounds,
             "require_clean_tree": True,
             "trace_redaction": True,
+            "terminal_title": False,
             "max_diff_chars": 60000,
             "max_file_bytes": 262144,
             "command_timeout": 60,
@@ -752,6 +937,7 @@ class IntegrationTests(unittest.TestCase):
         harness.LOCK_PATH = harness.RUNS_DIR / ".lock"
         try:
             runner = harness.Harness(cfg, self._args())
+            self.addCleanup(runner._heartbeat_stop.set)
             with self.assertRaises(SystemExit) as ctx:
                 runner.run()
         finally:
@@ -769,6 +955,10 @@ class IntegrationTests(unittest.TestCase):
         note = obsidian / "Corridas" / "demo" / f"{runner.run_id}.md"
         self.assertTrue(note.exists())
         self.assertIn('outcome: "success"', note.read_text(encoding="utf-8"))
+        live = json.loads((root / "runs" / "current.json").read_text(encoding="utf-8"))
+        self.assertEqual(live["status"], "done")
+        self.assertEqual(live["outcome"], "success")
+        self.assertEqual(live["run_id"], runner.run_id)
 
     def test_review_gate_blocks(self):
         cfg, repo, obsidian, root = self._setup(review_verdict="CHANGES_REQUESTED")
@@ -778,6 +968,7 @@ class IntegrationTests(unittest.TestCase):
         harness.LOCK_PATH = harness.RUNS_DIR / ".lock"
         try:
             runner = harness.Harness(cfg, self._args())
+            self.addCleanup(runner._heartbeat_stop.set)
             with self.assertRaises(SystemExit) as ctx:
                 runner.run()
         finally:
