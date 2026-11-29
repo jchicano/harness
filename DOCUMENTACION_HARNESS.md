@@ -168,15 +168,15 @@ Formato:
 
 ## 7. Guardrails
 
-1. **OpenCode**:
-   - **Global** (`~/.config/opencode/opencode.json`): políticas que deniegan
-     `git push` (también vía `git -C`, `git -c` y `--git-dir`),
-     `git reset --hard`, `rm -rf`, `chmod -R 777` y lecturas de `.env`.
-     Aplican a todos los proyectos y no pueden ser re-habilitadas por un
-     `opencode.json` de proyecto.
-   - **Proyecto** (`/Users/mac/projects/opencode.json`): las mismas políticas más
-     los agentes `harness-builder` (edita), `harness-planner` y
-     `harness-reviewer` (solo lectura).
+1. **OpenCode** (`/Users/mac/projects/opencode.json`): restricciones **por
+   agente** en `agents.harness-*.permissions`:
+   - `harness-builder`: edita, pero `deny` para `git push` (también con `-C`,
+     `-c`, `--git-dir`), `git reset --hard`, `rm -rf`, `chmod -R 777` y `.env`.
+   - `harness-planner` y `harness-reviewer`: `edit` denegado y las mismas
+     prohibiciones de shell.
+   - Los agentes normales (Build, Plan) no se ven afectados.
+   - Se usan `permissions` y no `policies` porque `tool.use` bloquea a todos
+     los agentes, incluido Build.
 2. **Harness**:
    - Rama `main`/`master` → aprobación.
    - Árbol sucio → aprobación o `--allow-dirty`.
@@ -185,9 +185,9 @@ Formato:
    - Trazas y diffs redactados antes de guardarse.
    - Nunca `commit` ni `push`.
 
-> Las políticas globales viven en `~/.config/opencode/opencode.json` y aplican a
-> todos los proyectos; las de proyecto solo añaden agentes y refuerzan lo mismo.
-> El harness mantiene además sus propios guardrails.
+> Un bloqueo global duro exigiría `policies` en
+> `~/.config/opencode/opencode.json`, que afectaría también a Build. El harness
+> mantiene además sus propios guardrails (prompt + escaneo del diff).
 
 ---
 

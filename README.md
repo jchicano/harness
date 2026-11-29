@@ -293,15 +293,20 @@ agentes nativos `build`/`plan` y avisa.
 
 ## Guardrails
 
-`setup.sh` instala las políticas en dos niveles:
+`setup.sh` instala las restricciones en los **agentes `harness-*`** de
+`/Users/mac/projects/opencode.json`, no en políticas globales:
 
-- **Global** (`~/.config/opencode/opencode.json`): deniega `git push` (incluidas
-  variantes con `git -C`, `git -c` y `--git-dir`), `git reset --hard`, `rm -rf`,
-  `rm -fr`, `chmod -R 777` y lecturas/copias de `.env` por shell. Al ser global,
-  aplica a todos los proyectos y **no puede ser re-habilitada** por un
-  `opencode.json` de proyecto.
-- **Proyecto** (`/Users/mac/projects/opencode.json`): las mismas políticas más los
-  agentes `harness-*`, con `edit` denegado para planner/reviewer.
+- `harness-builder`: permite editar/leer/shell, pero deniega `git push`
+  (incluidas variantes `git -C`, `git -c` y `--git-dir`), `git reset --hard`,
+  `rm -rf`, `rm -fr`, `chmod -R 777` y lecturas/copias de `.env`.
+- `harness-planner` y `harness-reviewer`: `edit` denegado, lectura permitida y
+  las mismas prohibiciones de shell.
+- Los agentes normales (**Build**, Plan, etc.) **no se ven afectados** y pueden
+  hacer push como siempre.
+
+OpenCode no tiene políticas por agente: `policies` (`tool.use`) bloquea a todos
+los agentes, incluido Build. Por eso estas reglas viven en `permissions` de cada
+agente, que se evalúan después de las globales y usan la última coincidencia.
 
 Además, el harness:
 
@@ -311,10 +316,10 @@ Además, el harness:
 - Detecta tests debilitados (`skip`, `only`, `xfail`) y rutas protegidas.
 - Exige árbol limpio (o aprobación explícita) para que el diff sea atribuible.
 
-> Para desactivar una política, edita `~/.config/opencode/opencode.json` y
-> ejecuta `opencode reload`; `setup.sh` volverá a añadirla si lo ejecutas de
-> nuevo. Los pushes manuales siguen siendo posibles desde una terminal fuera de
-> OpenCode (Terminal.app, Orca, etc.).
+> `setup.sh` reescribe los permisos de `harness-*` y elimina las antiguas
+> políticas globales que bloqueaban a todos los agentes. Si quieres un bloqueo
+> duro para **todos** los agentes, usa `policies` (`tool.use`), asumiendo que
+> también afectará a Build.
 
 ---
 
