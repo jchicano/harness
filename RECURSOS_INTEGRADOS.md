@@ -41,7 +41,7 @@ Recursos revisados:
 | Revisión del cambio exacto | El prompt del revisor incluye `diff.text` completo (tracked + untracked) y el estado de git. |
 | Verifier independiente | El revisor usa otro agente/modelo (`harness-reviewer`), es de solo lectura y su veredicto es un gate real. |
 | Fallbacks de modelo | `resolve_agent_name` cae a `build`/`plan` si el agente configurado no existe; presets alternativos (`eco`, `deep`, `pi`). |
-| Modos de permisos | Agentes OpenCode con `edit: deny` para planner/reviewer; políticas globales que deniegan `push`, `reset --hard`, `rm -rf` y lecturas de `.env`. |
+| Modos de permisos | Agentes OpenCode con `edit: deny` para planner/reviewer y `permissions` que deniegan `push`, `reset --hard`, `rm -rf` y `.env` **solo en `harness-*`**; los agentes normales no se ven afectados. |
 
 ### Qué no se integró
 
@@ -149,7 +149,7 @@ positivos de éxito. Estos son los más importantes:
 - **La memoria es Markdown legible**, no una base de datos opaca.
 - **Los tests del harness no dependen de red ni de modelos.**
 - **Los guardrails son defensa en profundidad:** prompt + permisos de agente
-  + políticas de OpenCode + escaneo de diff + verificación determinista.
+  + escaneo de diff + verificación determinista.
 
 ---
 

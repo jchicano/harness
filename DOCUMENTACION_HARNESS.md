@@ -238,8 +238,8 @@ Cubren:
 - La calidad del resultado depende del modelo elegido; el harness garantiza
   el proceso, no el talento del modelo.
 - `pi` no está instalado por defecto.
-- Las políticas globales de OpenCode pueden estorbar en trabajo manual; se
-  documenta cómo ajustarlas.
+- Los permisos de `harness-*` se reescriben con `setup.sh`; ajústalos ahí si
+  quieres cambiar qué comandos puede ejecutar cada agente.
 
 ---
 
