@@ -156,28 +156,47 @@ fi
 # Guardrails reales de OpenCode (agentes restringidos + políticas)
 # ---------------------------------------------------------------------------
 GUARDRAIL="$PROJECTS/opencode.json"
+GLOBAL_GUARDRAIL="$HOME/.config/opencode/opencode.json"
 if [ -f "$GUARDRAIL" ]; then
   echo "· Ya existe $GUARDRAIL; se intentará fusionar sin sobrescribir."
 fi
+if [ -f "$GLOBAL_GUARDRAIL" ]; then
+  echo "· Ya existe $GLOBAL_GUARDRAIL; se intentará fusionar sin sobrescribir."
+fi
 
-python3 - "$GUARDRAIL" <<'PY'
+python3 - "$GUARDRAIL" "$GLOBAL_GUARDRAIL" <<'PY'
 import json
 import sys
 from pathlib import Path
 
-path = Path(sys.argv[1])
+project_path = Path(sys.argv[1]).expanduser()
+global_path = Path(sys.argv[2]).expanduser()
 wanted_policies = [
     {"action": "tool.use", "resource": "shell:git push *", "effect": "deny"},
     {"action": "tool.use", "resource": "shell:git push --force *", "effect": "deny"},
+    # Variantes que evitan el patrón literal `git push` (p. ej. git -C <repo> push).
+    {"action": "tool.use", "resource": "shell:git -C * push *", "effect": "deny"},
+    {"action": "tool.use", "resource": "shell:git -C* push*", "effect": "deny"},
+    {"action": "tool.use", "resource": "shell:git -c * push *", "effect": "deny"},
+    {"action": "tool.use", "resource": "shell:git --git-dir * push *", "effect": "deny"},
+    {"action": "tool.use", "resource": "shell:git --git-dir=* push *", "effect": "deny"},
     {"action": "tool.use", "resource": "shell:git reset --hard *", "effect": "deny"},
     {"action": "tool.use", "resource": "shell:rm -rf *", "effect": "deny"},
     {"action": "tool.use", "resource": "shell:rm -fr *", "effect": "deny"},
     {"action": "tool.use", "resource": "shell:chmod -R 777 *", "effect": "deny"},
+    {"action": "tool.use", "resource": "read:*.env", "effect": "deny"},
+    {"action": "tool.use", "resource": "read:*.env.*", "effect": "deny"},
     {"action": "tool.use", "resource": "shell:cat *.env*", "effect": "deny"},
     {"action": "tool.use", "resource": "shell:grep * .env*", "effect": "deny"},
     {"action": "tool.use", "resource": "shell:head *.env*", "effect": "deny"},
     {"action": "tool.use", "resource": "shell:tail *.env*", "effect": "deny"},
+    {"action": "tool.use", "resource": "shell:less *.env*", "effect": "deny"},
+    {"action": "tool.use", "resource": "shell:more *.env*", "effect": "deny"},
     {"action": "tool.use", "resource": "shell:source *.env*", "effect": "deny"},
+    {"action": "tool.use", "resource": "shell:sed * .env*", "effect": "deny"},
+    {"action": "tool.use", "resource": "shell:awk * .env*", "effect": "deny"},
+    {"action": "tool.use", "resource": "shell:cp *.env* *", "effect": "deny"},
+    {"action": "tool.use", "resource": "shell:mv *.env* *", "effect": "deny"},
 ]
 
 wanted_agents = {
@@ -225,37 +244,47 @@ wanted_agents = {
     },
 }
 
-if path.exists():
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError:
-        print(f"⚠️  {path} no es JSON válido (¿JSONC?). No se modifica; fusiona a mano.")
-        raise SystemExit(0)
-else:
-    data = {"$schema": "https://opencode.ai/config.json"}
+def merge(path: Path, include_agents: bool) -> None:
+    if path.exists():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            print(f"⚠️  {path} no es JSON válido (¿JSONC?). No se modifica; fusiona a mano.")
+            return
+    else:
+        data = {"$schema": "https://opencode.ai/config.json"}
 
-if not isinstance(data, dict):
-    print(f"⚠️  {path} no contiene un objeto JSON. No se modifica.")
-    raise SystemExit(0)
+    if not isinstance(data, dict):
+        print(f"⚠️  {path} no contiene un objeto JSON. No se modifica.")
+        return
 
-policies = data.setdefault("policies", [])
-if not isinstance(policies, list):
-    policies = []
-    data["policies"] = policies
-existing = {(p.get("action"), p.get("resource")) for p in policies if isinstance(p, dict)}
-for policy in wanted_policies:
-    if (policy["action"], policy["resource"]) not in existing:
-        policies.append(policy)
+    policies = data.setdefault("policies", [])
+    if not isinstance(policies, list):
+        policies = []
+        data["policies"] = policies
+    existing = {(p.get("action"), p.get("resource")) for p in policies
+                if isinstance(p, dict)}
+    for policy in wanted_policies:
+        if (policy["action"], policy["resource"]) not in existing:
+            policies.append(policy)
 
-agents = data.setdefault("agents", {})
-if not isinstance(agents, dict):
-    agents = {}
-    data["agents"] = agents
-for name, definition in wanted_agents.items():
-    agents.setdefault(name, definition)
+    if include_agents:
+        agents = data.setdefault("agents", {})
+        if not isinstance(agents, dict):
+            agents = {}
+            data["agents"] = agents
+        for name, definition in wanted_agents.items():
+            agents.setdefault(name, definition)
 
-path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-print(f"✅ Guardrails OpenCode en {path}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n",
+                    encoding="utf-8")
+    scope = "proyecto + agentes" if include_agents else "global"
+    print(f"✅ Guardrails OpenCode ({scope}) en {path}")
+
+
+merge(project_path, include_agents=True)
+merge(global_path, include_agents=False)
 PY
 
 chmod +x "$HARNESS_DIR/harness.py" 2>/dev/null || true

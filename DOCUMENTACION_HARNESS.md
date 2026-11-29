@@ -168,10 +168,14 @@ Formato:
 
 ## 7. Guardrails
 
-1. **OpenCode** (`/Users/mac/projects/opencode.json`, creado por `setup.sh`):
-   - Políticas que deniegan `git push`, `git reset --hard`, `rm -rf`,
-     `chmod -R 777` y lecturas de `.env` por shell.
-   - Agentes `harness-builder` (edita), `harness-planner` y
+1. **OpenCode**:
+   - **Global** (`~/.config/opencode/opencode.json`): políticas que deniegan
+     `git push` (también vía `git -C`, `git -c` y `--git-dir`),
+     `git reset --hard`, `rm -rf`, `chmod -R 777` y lecturas de `.env`.
+     Aplican a todos los proyectos y no pueden ser re-habilitadas por un
+     `opencode.json` de proyecto.
+   - **Proyecto** (`/Users/mac/projects/opencode.json`): las mismas políticas más
+     los agentes `harness-builder` (edita), `harness-planner` y
      `harness-reviewer` (solo lectura).
 2. **Harness**:
    - Rama `main`/`master` → aprobación.
@@ -181,8 +185,9 @@ Formato:
    - Trazas y diffs redactados antes de guardarse.
    - Nunca `commit` ni `push`.
 
-> Las políticas de OpenCode son globales para `/Users/mac/projects`. Se pueden
-> editar o quitar; el harness mantiene sus propios guardrails.
+> Las políticas globales viven en `~/.config/opencode/opencode.json` y aplican a
+> todos los proyectos; las de proyecto solo añaden agentes y refuerzan lo mismo.
+> El harness mantiene además sus propios guardrails.
 
 ---
 

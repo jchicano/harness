@@ -293,11 +293,15 @@ agentes nativos `build`/`plan` y avisa.
 
 ## Guardrails
 
-`setup.sh` fusiona en `/Users/mac/projects/opencode.json`:
+`setup.sh` instala las políticas en dos niveles:
 
-- Políticas que deniegan `git push`, `git reset --hard`, `rm -rf`, `rm -fr`,
-  `chmod -R 777` y lecturas directas de `.env`.
-- Agentes `harness-*` con `edit` denegado para planner/reviewer.
+- **Global** (`~/.config/opencode/opencode.json`): deniega `git push` (incluidas
+  variantes con `git -C`, `git -c` y `--git-dir`), `git reset --hard`, `rm -rf`,
+  `rm -fr`, `chmod -R 777` y lecturas/copias de `.env` por shell. Al ser global,
+  aplica a todos los proyectos y **no puede ser re-habilitada** por un
+  `opencode.json` de proyecto.
+- **Proyecto** (`/Users/mac/projects/opencode.json`): las mismas políticas más los
+  agentes `harness-*`, con `edit` denegado para planner/reviewer.
 
 Además, el harness:
 
@@ -307,9 +311,10 @@ Además, el harness:
 - Detecta tests debilitados (`skip`, `only`, `xfail`) y rutas protegidas.
 - Exige árbol limpio (o aprobación explícita) para que el diff sea atribuible.
 
-> Las políticas de OpenCode son globales para `/Users/mac/projects`. Si te
-> estorban para trabajo manual, edita `opencode.json` y elimina las políticas
-> que no quieras; el harness seguirá funcionando con sus propios guardrails.
+> Para desactivar una política, edita `~/.config/opencode/opencode.json` y
+> ejecuta `opencode reload`; `setup.sh` volverá a añadirla si lo ejecutas de
+> nuevo. Los pushes manuales siguen siendo posibles desde una terminal fuera de
+> OpenCode (Terminal.app, Orca, etc.).
 
 ---
 
