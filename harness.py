@@ -2382,7 +2382,13 @@ def format_live_status(snapshot: Dict[str, Any]) -> str:
     if data.get("worktree"):
         lines.append(f"   Worktree: {data['worktree']}")
     if data.get("run_id"):
-        lines.append(f"   Traza: runs/{data['run_id']}.json")
+        trace_path = RUNS_DIR / f"{data['run_id']}.json"
+        if trace_path.exists():
+            lines.append(f"   Traza: runs/{data['run_id']}.json")
+        elif snapshot["status"] == "running" and not snapshot["dead"]:
+            lines.append("   Traza: aún no guardada (se escribe al terminar)")
+        else:
+            lines.append("   Traza: no guardada (proceso interrumpido)")
     return "\n".join(lines)
 
 
