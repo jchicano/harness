@@ -184,6 +184,25 @@ DENY_SHELL = [
     "git -c * commit *",
     "git --git-dir * commit *",
     "git --git-dir=* commit *",
+    # Commits/push alternativos que evitan los patrones de arriba.
+    "git commit-tree *",
+    "git -C * commit-tree *",
+    "git -C* commit-tree*",
+    "git -c * commit-tree *",
+    "git --git-dir * commit-tree *",
+    "git --git-dir=* commit-tree *",
+    "git send-pack *",
+    "git -C * send-pack *",
+    "git -C* send-pack*",
+    "git -c * send-pack *",
+    "git --git-dir * send-pack *",
+    "git --git-dir=* send-pack *",
+    "git update-ref *",
+    "git -C * update-ref *",
+    "git -C* update-ref*",
+    "git -c * update-ref *",
+    "git --git-dir * update-ref *",
+    "git --git-dir=* update-ref *",
     "git reset --hard *",
     "rm -rf *",
     "rm -fr *",
@@ -212,6 +231,15 @@ def agent_permissions(can_edit: bool, can_shell: bool):
         {"action": "read", "resource": resource, "effect": "deny"}
         for resource in DENY_READ
     )
+    if not can_edit:
+        # Los roles de solo lectura no salen del workspace ni usan MCP/Code Mode.
+        permissions.extend([
+            {"action": "external_directory", "resource": "*", "effect": "deny"},
+            {"action": "mcp.use", "resource": "*", "effect": "deny"},
+            {"action": "execute", "resource": "*", "effect": "deny"},
+        ])
+    # Ningún rol puede delegar en un subagente con más permisos que él.
+    permissions.append({"action": "subagent", "resource": "*", "effect": "deny"})
     if can_shell:
         permissions.append({"action": "shell", "resource": "*", "effect": "allow"})
         permissions.extend(
@@ -300,6 +328,60 @@ if isinstance(policies, list):
 path.parent.mkdir(parents=True, exist_ok=True)
 path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 print(f"✅ Agentes harness-* con permisos restringidos en {path}")
+PY
+
+# ---------------------------------------------------------------------------
+# Agentes globales: harness-* también debe existir fuera de /Users/mac/projects.
+# Se copian SOLO los agentes (nunca policies globales) preservando otras claves.
+# ---------------------------------------------------------------------------
+GLOBAL_GUARDRAIL="$HOME/.config/opencode/opencode.json"
+python3 - "$GUARDRAIL" "$GLOBAL_GUARDRAIL" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+source = Path(sys.argv[1]).expanduser()
+target = Path(sys.argv[2]).expanduser()
+
+try:
+    src = json.loads(source.read_text(encoding="utf-8"))
+except (OSError, json.JSONDecodeError) as exc:
+    print(f"⚠️  No se pudo leer {source}: {exc}. No se sincronizan agentes globales.")
+    raise SystemExit(0)
+
+harness_agents = src.get("agents") if isinstance(src, dict) else None
+if not isinstance(harness_agents, dict) or not harness_agents:
+    print(f"⚠️  {source} no define agentes. No se sincronizan agentes globales.")
+    raise SystemExit(0)
+
+if target.exists():
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        print(f"⚠️  {target} no es JSON válido (¿JSONC?). No se modifica; fusiona a mano.")
+        raise SystemExit(0)
+    if not isinstance(data, dict):
+        print(f"⚠️  {target} no contiene un objeto JSON. No se modifica.")
+        raise SystemExit(0)
+else:
+    data = {"$schema": "https://opencode.ai/config.json"}
+
+agents = data.setdefault("agents", {})
+if not isinstance(agents, dict):
+    agents = {}
+    data["agents"] = agents
+
+# Fusiona los agentes harness-* sin borrar agentes propios del usuario.
+for name, definition in harness_agents.items():
+    if name.startswith("harness-"):
+        agents[name] = definition
+
+# Las policies son globales para todos los agentes (incluido Build): no se copian.
+data.pop("policies", None)
+
+target.parent.mkdir(parents=True, exist_ok=True)
+target.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+print(f"✅ Agentes harness-* sincronizados en {target} (sin policies)")
 PY
 
 chmod +x "$HARNESS_DIR/harness.py" 2>/dev/null || true

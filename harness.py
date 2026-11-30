@@ -521,11 +521,14 @@ def scan_diff(diff: str, cfg: Dict[str, Any], changed_files: Optional[List[str]]
                 })
 
     repo_cfg = repo_cfg or {}
+    protected_severity = str(repo_cfg.get("protected_paths_severity", "medium"))
     for path in changed_files or []:
         for pattern in repo_cfg.get("protected_paths", []):
             if fnmatch.fnmatch(path, pattern):
                 findings.append({
-                    "kind": "protected_path", "severity": "medium", "pattern": pattern,
+                    "kind": "protected_path",
+                    "severity": protected_severity,
+                    "pattern": pattern,
                     "detail": f"El cambio toca un archivo protegido: {path}",
                 })
 
@@ -581,6 +584,16 @@ def resolve_agent_name(repo: Path, requested: Optional[str], fallback: str,
     if not cache["agents"] or requested in cache["agents"]:
         return requested
     return fallback
+
+
+# En modo estricto cada rol solo puede usar agentes diseñados para él. Los
+# overrides (--agent-builder/--agent-reviewer) no pueden romper la separación:
+# un rol de solo lectura nunca debe caer en build/plan ni un builder en plan.
+STRICT_ROLE_AGENTS = {
+    "builder": {"harness-builder"},
+    "planner": {"harness-planner", "harness-reviewer"},
+    "reviewer": {"harness-planner", "harness-reviewer"},
+}
 
 
 def guardrail_agents(cfg: Dict[str, Any]) -> Dict[str, Any]:
@@ -1071,6 +1084,7 @@ class Harness:
             if not shutil.which(cli):
                 raise SystemExit(f"❌ CLI no instalado para {role}: '{cli}'. Instálalo o cambia el preset.")
 
+        self._validate_read_only_agent_clis(needed_roles)
         self._resolve_agent_names(needed_roles)
 
         if is_git_repo(self.repo_path):
@@ -1116,7 +1130,32 @@ class Harness:
             self.baseline_snapshot = snapshot_tree(self.repo_path, self.cfg)
         self.trace["baseline_diff"] = self.current_diff().hash
 
+    def _validate_read_only_agent_clis(self, roles: List[str]) -> None:
+        """Planner/reviewer deben usar OpenCode para que sus permisos apliquen.
+
+        Con otros CLIs (p. ej. el preset `pi`) no hay shell:deny ni edit:deny;
+        solo quedan el prompt y la comprobación post-hoc del diff.
+        """
+        allow_unrestricted = bool(
+            self.cfg.get("allow_unrestricted_read_only_agents", False)
+        )
+        for role in roles:
+            if role not in {"planner", "reviewer"}:
+                continue
+            spec = self.agents.get(role) or {}
+            cli = str(spec.get("cli") or "")
+            if is_opencode_cli(cli) or allow_unrestricted:
+                continue
+            raise SystemExit(
+                f"❌ El rol '{role}' usa el CLI '{cli}', que no aplica los permisos de "
+                "OpenCode (p. ej. el preset 'pi'): no hay edit:deny ni shell:deny. "
+                "Usa un preset con cli 'opencode' o activa "
+                "allow_unrestricted_read_only_agents=true asumiendo que solo hay prompt "
+                "y comprobación post-hoc, sin aislamiento de permisos."
+            )
+
     def _resolve_agent_names(self, roles: Optional[List[str]] = None) -> None:
+        strict = bool(self.cfg.get("require_harness_agents", True))
         for role in roles or ["builder", "planner", "reviewer"]:
             spec = self.agents.get(role)
             if not spec:
@@ -1127,7 +1166,24 @@ class Harness:
             fallback = "build" if role == "builder" else "plan"
             resolved = resolve_agent_name(self.repo_path, requested, fallback, self.agent_cache)
             if resolved != requested:
-                self.log(f"⚠️  Agente '{requested}' no disponible en OpenCode; usando '{fallback}'.")
+                if strict:
+                    raise SystemExit(
+                        f"❌ El rol '{role}' pidió el agente '{requested}', no disponible en "
+                        f"OpenCode; el fallback sería '{resolved}'. Ejecuta setup.sh para "
+                        "instalar los agentes harness-* globalmente o pon "
+                        "require_harness_agents=false para permitir el fallback (menos seguro)."
+                    )
+                self.log(f"⚠️  Agente '{requested}' no disponible en OpenCode; usando '{resolved}'.")
+            if strict:
+                allowed = STRICT_ROLE_AGENTS.get(role, set())
+                if allowed and resolved not in allowed:
+                    expected = " o ".join(f"'{name}'" for name in sorted(allowed))
+                    raise SystemExit(
+                        f"❌ El rol '{role}' resolvió al agente '{resolved}', no permitido. "
+                        f"Usa {expected}; los overrides de agente no pueden romper la "
+                        "separación de roles. También puedes desactivar "
+                        "require_harness_agents=false (menos seguro)."
+                    )
             spec["agent"] = resolved
 
     def _create_worktree(self) -> None:

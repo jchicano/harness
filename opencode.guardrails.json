@@ -27,6 +27,11 @@
           "effect": "deny"
         },
         {
+          "action": "subagent",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
           "action": "shell",
           "resource": "*",
           "effect": "allow"
@@ -94,6 +99,96 @@
         {
           "action": "shell",
           "resource": "git --git-dir=* commit *",
+          "effect": "deny"
+        },
+        {
+          "action": "shell",
+          "resource": "git commit-tree *",
+          "effect": "deny"
+        },
+        {
+          "action": "shell",
+          "resource": "git -C * commit-tree *",
+          "effect": "deny"
+        },
+        {
+          "action": "shell",
+          "resource": "git -C* commit-tree*",
+          "effect": "deny"
+        },
+        {
+          "action": "shell",
+          "resource": "git -c * commit-tree *",
+          "effect": "deny"
+        },
+        {
+          "action": "shell",
+          "resource": "git --git-dir * commit-tree *",
+          "effect": "deny"
+        },
+        {
+          "action": "shell",
+          "resource": "git --git-dir=* commit-tree *",
+          "effect": "deny"
+        },
+        {
+          "action": "shell",
+          "resource": "git send-pack *",
+          "effect": "deny"
+        },
+        {
+          "action": "shell",
+          "resource": "git -C * send-pack *",
+          "effect": "deny"
+        },
+        {
+          "action": "shell",
+          "resource": "git -C* send-pack*",
+          "effect": "deny"
+        },
+        {
+          "action": "shell",
+          "resource": "git -c * send-pack *",
+          "effect": "deny"
+        },
+        {
+          "action": "shell",
+          "resource": "git --git-dir * send-pack *",
+          "effect": "deny"
+        },
+        {
+          "action": "shell",
+          "resource": "git --git-dir=* send-pack *",
+          "effect": "deny"
+        },
+        {
+          "action": "shell",
+          "resource": "git update-ref *",
+          "effect": "deny"
+        },
+        {
+          "action": "shell",
+          "resource": "git -C * update-ref *",
+          "effect": "deny"
+        },
+        {
+          "action": "shell",
+          "resource": "git -C* update-ref*",
+          "effect": "deny"
+        },
+        {
+          "action": "shell",
+          "resource": "git -c * update-ref *",
+          "effect": "deny"
+        },
+        {
+          "action": "shell",
+          "resource": "git --git-dir * update-ref *",
+          "effect": "deny"
+        },
+        {
+          "action": "shell",
+          "resource": "git --git-dir=* update-ref *",
           "effect": "deny"
         },
         {
@@ -199,6 +294,26 @@
           "effect": "deny"
         },
         {
+          "action": "external_directory",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
+          "action": "mcp.use",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
+          "action": "execute",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
+          "action": "subagent",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
           "action": "shell",
           "resource": "*",
           "effect": "deny"
@@ -228,6 +343,26 @@
         {
           "action": "read",
           "resource": "*.env.*",
+          "effect": "deny"
+        },
+        {
+          "action": "external_directory",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
+          "action": "mcp.use",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
+          "action": "execute",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
+          "action": "subagent",
+          "resource": "*",
           "effect": "deny"
         },
         {

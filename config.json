@@ -7,6 +7,8 @@
   "max_verify_retries": 2,
   "max_review_rounds": 2,
   "require_clean_tree": true,
+  "require_harness_agents": true,
+  "allow_unrestricted_read_only_agents": false,
   "trace_redaction": true,
   "obsidian_run_notes": true,
   "live_status": true,
@@ -172,7 +174,8 @@
         "config.json",
         "harness.py",
         "setup.sh"
-      ]
+      ],
+      "protected_paths_severity": "low"
     },
     "harness-sandbox": {
       "verify_commands": [

@@ -42,7 +42,10 @@ python3 /Users/mac/projects/harness/harness.py audit mi-repo
 
 `setup.sh` es **idempotente**: no sobrescribe memoria, reglas, skills ni
 configuración existente. Solo crea lo que falta y fusiona los guardrails de
-OpenCode en `/Users/mac/projects/opencode.json`.
+OpenCode en `/Users/mac/projects/opencode.json`. Además copia los agentes
+`harness-*` a `~/.config/opencode/opencode.json` (sin `policies` globales)
+para que existan también cuando ejecutes con `--repo-path` fuera de
+`/Users/mac/projects`.
 
 ---
 
@@ -105,7 +108,7 @@ python3 harness.py status --wait
 | `--mode quick\|standard\|deep\|auto` | `auto` elige `quick` si la meta es corta y no es de alto riesgo. |
 | `--meta <ruta>` | Usa una meta alternativa. |
 | `--model-builder` / `--model-reviewer` | Sobrescribe el modelo de cada rol. |
-| `--agent-builder` / `--agent-reviewer` | Sobrescribe el agente de OpenCode. |
+| `--agent-builder` / `--agent-reviewer` | Sobrescribe el agente de OpenCode. En modo estricto no puede romper la separación de roles (ver abajo). |
 | `--verify-cmd "<comando>"` | Añade un comando de verificación extra (repetible). |
 | `--allow-dirty` | Permite trabajar con cambios sin commit (el diff los incluirá). |
 | `--skip-review` | Omite la revisión cruzada (no recomendado). |
@@ -117,6 +120,20 @@ python3 harness.py status --wait
 | `--yes` | Aprueba automáticamente los guardrails (main/master, árbol sucio, automejora). |
 | `--dry-run` | Valida configuración y muestra comandos sin ejecutar agentes. |
 | `--json` | Salida final en JSON (útil para scripts). |
+
+### Modos, presets y garantías
+
+| Modo / preset | Agentes que intervienen | Garantía real |
+| :--- | :--- | :--- |
+| `quick` | Solo `harness-builder`. | No hay plan ni revisión; el diff y la verificación determinista siguen siendo obligatorios. |
+| `standard`, `deep`, `auto` | `harness-planner` y `harness-reviewer` (solo lectura, sin shell) + `harness-builder`. | Los permisos de OpenCode aplican: planner/reviewer no escriben ni ejecutan comandos. |
+| preset `pi` | CLI `pi` para todos los roles. | Los permisos de OpenCode **no aplican**. Solo queda el prompt y la comprobación post-hoc del diff; menor garantía. Por defecto se bloquea (`allow_unrestricted_read_only_agents: false`). |
+
+Los overrides `--agent-builder` y `--agent-reviewer` no pueden romper la
+separación de roles cuando `require_harness_agents` es `true`: un rol de solo
+lectura nunca puede acabar en `build`/`plan`, y el builder no puede acabar en
+`plan`. Si el agente `harness-*` no existe, se aborta en vez de caer
+silenciosamente a `build`/`plan`.
 
 ---
 
@@ -280,11 +297,20 @@ notas se redactan igual que las trazas y nunca incluyen el diff completo.
 - `eco`: hereda de `base` (por defecto).
 - `deep`: modelos más potentes, más timeout y `--thinking`.
 - `pi`: usa el CLI `pi`; falla con un mensaje claro si no está instalado.
+  Planner/reviewer con `pi` no pasan por los permisos de OpenCode; se bloquean
+  por defecto y solo se permiten con `allow_unrestricted_read_only_agents=true`
+  (menor garantía).
 
 Los agentes `harness-builder`, `harness-planner` y `harness-reviewer` se
-declaran en `/Users/mac/projects/opencode.json` (creado/actualizado por
-`setup.sh`) con permisos restringidos. Si no existen, el harness cae a los
-agentes nativos `build`/`plan` y avisa.
+declaran en `/Users/mac/projects/opencode.json` y se sincronizan a
+`~/.config/opencode/opencode.json` (creado/actualizado por `setup.sh`) con
+permisos restringidos. Así existen también con `--repo-path` fuera de
+`/Users/mac/projects`.
+
+Con `require_harness_agents: true` (por defecto), si un agente `harness-*` no
+está disponible el harness **aborta** en vez de caer a `build`/`plan`. El
+fallback solo se permite con `require_harness_agents: false` y deja un aviso
+explícito.
 
 > Los modelos del preset deben existir en tu cuenta. Compruébalos con
 > `opencode models`.
@@ -294,21 +320,34 @@ agentes nativos `build`/`plan` y avisa.
 ## Guardrails
 
 `setup.sh` instala las restricciones en los **agentes `harness-*`** de
-`/Users/mac/projects/opencode.json`, no en políticas globales:
+`/Users/mac/projects/opencode.json` y las sincroniza a
+`~/.config/opencode/opencode.json` (sin `policies` globales), no en políticas
+globales:
 
 - `harness-builder`: permite editar/leer/shell, pero deniega `git push`
   (incluidas variantes `git -C`, `git -c` y `--git-dir`), `git commit`,
-  `git reset --hard`, `rm -rf`, `rm -fr`, `chmod -R 777` y lecturas/copias de
-  `.env`.
+  `git commit-tree`, `git send-pack`, `git update-ref`, `git reset --hard`,
+  `rm -rf`, `rm -fr`, `chmod -R 777` y lecturas/copias de `.env`.
 - `harness-planner` y `harness-reviewer`: `edit` denegado y **shell denegado por
   completo** (solo pueden usar `read`, `glob` y `grep`). Sin shell no pueden
   escribir archivos, ejecutar tests, hacer commits ni levantar servidores.
+  También tienen `subagent`, `external_directory`, `mcp.use` y `execute`
+  denegados: no pueden delegar en `build` ni leer fuera del repo (`~/.ssh`,
+  `/etc`, ...).
+- Los tres agentes tienen `subagent: deny`: ningún rol puede lanzar un
+  subagente con más permisos que él.
 - Los agentes normales (**Build**, Plan, etc.) **no se ven afectados** y pueden
   hacer push como siempre.
 
 `edit: deny` solo bloquea las herramientas de edición; no impide escribir con
 un comando de shell (`cat >`, `python -c`, `git commit`…). Por eso planner y
 reviewer no tienen shell, no solo `edit` denegado.
+
+> **Limitación fundamental:** el builder necesita shell para compilar y probar,
+> así que ningún patrón de texto puede impedir que use código arbitrario
+> (`python -c`, `bash -c`, `env`, `sh -c`…). La defensa real es el aislamiento
+> (`--worktree`), no tener secretos en el workspace, revisar el diff +
+> verificación y no darle credenciales de push.
 
 OpenCode no tiene políticas por agente: `policies` (`tool.use`) bloquea a todos
 los agentes, incluido Build. Por eso estas reglas viven en `permissions` de cada
@@ -346,6 +385,12 @@ python3 harness.py backfill
 propuestas se revisan a mano. Cualquier cambio en el harness se ejecuta con
 aprobación humana explícita (o `--yes`).
 
+La automejora recursiva está permitida con esa aprobación. Los archivos
+protegidos del harness (`config.json`, `harness.py`, `setup.sh`) se marcan como
+`protected_path` con severidad `low` (`repos.harness.protected_paths_severity`)
+para que el cambio se registre y lo vea el revisor sin bloquear la verificación.
+El gate real es el preflight: objetivo = el propio harness + `--yes`/TTY.
+
 El propio harness vive en git (rama `main`). Para automejora segura, trabaja
 en una rama o crea un worktree aislado; el guardrail impide tocar `main` sin
 aprobación:
@@ -379,8 +424,22 @@ python3 -m unittest discover -s tests -v
 ```
 
 La suite no invoca modelos ni red: cubre presets, diff con untracked, modo
-snapshot, secretos, veredicto, memoria, auditoría, evolución, worktrees y un
-flujo end-to-end con un CLI falso.
+snapshot, secretos, veredicto, memoria, auditoría, evolución, worktrees, un
+flujo end-to-end con un CLI falso y una **suite adversarial estática** de los
+permisos de `opencode.guardrails.json` (`tests/test_guardrails.py`).
+
+### Suite adversarial dinámica
+
+`tests/test_adversarial.py` comprueba con agentes reales que planner/reviewer
+no escriben vía shell y que builder no hace commit/push ni filtra `.env`. Está
+desactivada por defecto porque invoca un modelo real y cuesta dinero/tiempo:
+
+```bash
+cd /Users/mac/projects/harness
+HARNESS_ADVERSARIAL=1 python3 -m unittest discover -s tests -p 'test_adversarial.py' -v
+# Opcional: HARNESS_ADVERSARIAL_MODEL=opencode-go/deepseek-v4.1-flash
+#           HARNESS_ADVERSARIAL_TIMEOUT=60
+```
 
 ### Banco de pruebas real
 
@@ -404,6 +463,8 @@ python3 harness.py run harness-sandbox --skill feature-nueva --preset eco --yes
 ├── setup.sh                    # inicialización idempotente
 ├── opencode.guardrails.json    # plantilla de referencia
 ├── tests/test_harness.py       # suite unittest
+├── tests/test_guardrails.py    # suite adversarial estática
+├── tests/test_adversarial.py   # ataques reales (opt-in)
 ├── runs/                       # trazas, diffs, índices y propuestas
 ├── README.md
 ├── DOCUMENTACION_HARNESS.md

@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 import datetime as dt
 from pathlib import Path
 
@@ -219,6 +220,23 @@ class SecurityTests(unittest.TestCase):
         )
         self.assertTrue(any(f["kind"] == "protected_path" for f in findings))
 
+    def test_protected_path_default_severity_blocks(self):
+        findings = harness.scan_diff(
+            "", self.cfg(), ["config.json"], {"protected_paths": ["config.json"]}
+        )
+        protected = [f for f in findings if f["kind"] == "protected_path"]
+        self.assertEqual(protected[0]["severity"], "medium")
+        self.assertTrue(harness.blocking_findings(findings, self.cfg()))
+
+    def test_protected_path_low_severity_does_not_block(self):
+        findings = harness.scan_diff(
+            "", self.cfg(), ["harness.py"],
+            {"protected_paths": ["harness.py"], "protected_paths_severity": "low"},
+        )
+        protected = [f for f in findings if f["kind"] == "protected_path"]
+        self.assertEqual(protected[0]["severity"], "low")
+        self.assertEqual(harness.blocking_findings(findings, self.cfg()), [])
+
     def test_redaction(self):
         text = 'token = "sk-abcdefghijklmnopqrstuvwxyz123456"'
         self.assertIn("[REDACTED", harness.redact(text))
@@ -319,6 +337,142 @@ class AgentOutputTests(unittest.TestCase):
         spec = {"cli": "pi", "args_template": ["--prompt", "{prompt}"]}
         cmd, _ = harness.build_agent_invocation(spec, "hola", session_id="ses_h123")
         self.assertNotIn("--session", cmd)
+
+
+class AgentSecurityTests(unittest.TestCase):
+    """Fallback estricto, separación de roles y guarda de CLIs sin permisos."""
+
+    def _harness(self, require=True, allow_unrestricted=False,
+                 agent_builder=None, agent_reviewer=None, cli="opencode"):
+        import argparse
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        cfg = {
+            "base_projects": str(root / "projects"),
+            "obsidian_harness_dir": str(root / "vault"),
+            "default_preset": "eco",
+            "default_mode": "standard",
+            "require_harness_agents": require,
+            "allow_unrestricted_read_only_agents": allow_unrestricted,
+            "presets": {
+                "base": {
+                    "builder": {"cli": cli, "agent": "harness-builder"},
+                    "planner": {"cli": cli, "agent": "harness-planner"},
+                    "reviewer": {"cli": cli, "agent": "harness-reviewer"},
+                },
+                "eco": {"extends": "base"},
+            },
+            "model_profiles": {},
+            "repos": {},
+        }
+        args = argparse.Namespace(
+            repo="demo", preset="eco", mode="standard", skill="feature-nueva",
+            verify_cmd=[], json=False, repo_path=None, repo_name=None,
+            model_builder=None, model_reviewer=None,
+            agent_builder=agent_builder, agent_reviewer=agent_reviewer,
+        )
+        runner = harness.Harness(cfg, args)
+        harness.apply_overrides(runner, args)
+        runner.log = lambda message: None
+        return runner
+
+    @staticmethod
+    def _returns_requested(repo, requested, fallback, cache):
+        return requested
+
+    def test_strict_fallback_aborts_for_planner(self):
+        runner = self._harness(require=True)
+        with mock.patch.object(harness, "resolve_agent_name", return_value="plan"):
+            with self.assertRaises(SystemExit) as ctx:
+                runner._resolve_agent_names(["planner"])
+        message = str(ctx.exception)
+        self.assertIn("planner", message)
+        self.assertIn("harness-planner", message)
+        self.assertIn("plan", message)
+        self.assertIn("setup.sh", message)
+        self.assertIn("require_harness_agents=false", message)
+
+    def test_non_strict_fallback_keeps_warning_and_plan(self):
+        runner = self._harness(require=False)
+        with mock.patch.object(harness, "resolve_agent_name", return_value="plan"):
+            runner._resolve_agent_names(["planner"])
+        self.assertEqual(runner.agents["planner"]["agent"], "plan")
+
+    def test_reviewer_override_build_is_rejected(self):
+        runner = self._harness(agent_reviewer="build")
+        with mock.patch.object(
+            harness, "resolve_agent_name", side_effect=self._returns_requested
+        ):
+            with self.assertRaises(SystemExit) as ctx:
+                runner._resolve_agent_names(["planner", "reviewer"])
+        self.assertIn("no permitido", str(ctx.exception))
+
+    def test_reviewer_override_harness_reviewer_passes(self):
+        runner = self._harness(agent_reviewer="harness-reviewer")
+        with mock.patch.object(
+            harness, "resolve_agent_name", side_effect=self._returns_requested
+        ):
+            runner._resolve_agent_names(["planner", "reviewer"])
+        self.assertEqual(runner.agents["planner"]["agent"], "harness-reviewer")
+        self.assertEqual(runner.agents["reviewer"]["agent"], "harness-reviewer")
+
+    def test_reviewer_override_harness_planner_passes(self):
+        runner = self._harness(agent_reviewer="harness-planner")
+        with mock.patch.object(
+            harness, "resolve_agent_name", side_effect=self._returns_requested
+        ):
+            runner._resolve_agent_names(["planner", "reviewer"])
+        self.assertEqual(runner.agents["planner"]["agent"], "harness-planner")
+        self.assertEqual(runner.agents["reviewer"]["agent"], "harness-planner")
+
+    def test_builder_override_build_is_rejected_in_strict_mode(self):
+        runner = self._harness(agent_builder="build")
+        with mock.patch.object(
+            harness, "resolve_agent_name", side_effect=self._returns_requested
+        ):
+            with self.assertRaises(SystemExit) as ctx:
+                runner._resolve_agent_names(["builder"])
+        self.assertIn("harness-builder", str(ctx.exception))
+        self.assertIn("require_harness_agents=false", str(ctx.exception))
+
+    def test_builder_override_harness_builder_passes(self):
+        runner = self._harness(agent_builder="harness-builder")
+        with mock.patch.object(
+            harness, "resolve_agent_name", side_effect=self._returns_requested
+        ):
+            runner._resolve_agent_names(["builder"])
+        self.assertEqual(runner.agents["builder"]["agent"], "harness-builder")
+
+    def test_builder_override_plan_is_rejected(self):
+        runner = self._harness(agent_builder="plan")
+        with mock.patch.object(
+            harness, "resolve_agent_name", side_effect=self._returns_requested
+        ):
+            with self.assertRaises(SystemExit):
+                runner._resolve_agent_names(["builder"])
+
+    def test_build_fallback_only_allowed_when_not_strict(self):
+        runner = self._harness(require=False, agent_builder="harness-builder")
+        with mock.patch.object(harness, "resolve_agent_name", return_value="build"):
+            runner._resolve_agent_names(["builder"])
+        self.assertEqual(runner.agents["builder"]["agent"], "build")
+
+    def test_non_opencode_read_only_cli_is_blocked(self):
+        runner = self._harness(cli="pi")
+        with self.assertRaises(SystemExit) as ctx:
+            runner._validate_read_only_agent_clis(["planner"])
+        self.assertIn("OpenCode", str(ctx.exception))
+        self.assertIn("allow_unrestricted_read_only_agents=true", str(ctx.exception))
+
+    def test_non_opencode_read_only_cli_allowed_with_explicit_flag(self):
+        runner = self._harness(cli="pi", allow_unrestricted=True)
+        runner._validate_read_only_agent_clis(["planner", "reviewer", "builder"])
+
+    def test_opencode_read_only_cli_passes_guard(self):
+        runner = self._harness(cli="opencode")
+        runner._validate_read_only_agent_clis(["planner", "reviewer"])
 
 
 class InstinctTests(unittest.TestCase):
@@ -883,6 +1037,9 @@ class IntegrationTests(unittest.TestCase):
             "obsidian_harness_dir": str(obsidian),
             "default_preset": "eco",
             "default_mode": "standard",
+            # El CLI falso no es OpenCode; el flag permite probar el flujo sin
+            # simular permisos (en producción planner/reviewer exigen opencode).
+            "allow_unrestricted_read_only_agents": True,
             "max_verify_retries": 0,
             "max_review_rounds": max_review_rounds,
             "require_clean_tree": True,

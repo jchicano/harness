@@ -39,7 +39,7 @@ el mapa de recursos externos, ver `RECURSOS_INTEGRADOS.md`.
 | Checkouts externos | `--repo-path` y `--repo-name` | Permite ejecutar sobre worktrees de Orca fuera de `base_projects`. |
 | Revisión | Veredicto JSON + gate real | Un “revisado” sin aprobación explícita no significa nada. |
 | Auditoría | `audit` determinista por categorías | Saber qué falta sin depender de otro modelo. |
-| Automejora | `evolve` propone; el humano decide | Evita que el harness se reescriba solo. |
+| Automejora | `evolve` propone; la ejecución recursiva exige aprobación | Evita que el harness se reescriba solo sin gate humano. |
 
 ---
 
@@ -70,10 +70,14 @@ el mapa de recursos externos, ver `RECURSOS_INTEGRADOS.md`.
         ├── setup.sh
         ├── opencode.guardrails.json    # plantilla de referencia
         ├── tests/test_harness.py
+        ├── tests/test_guardrails.py    # adversarial estática
+        ├── tests/test_adversarial.py   # ataques reales (opt-in)
         ├── runs/                       # trazas, diffs, índice, evolve-*.md
         ├── README.md
         ├── DOCUMENTACION_HARNESS.md
         └── RECURSOS_INTEGRADOS.md
+
+~/.config/opencode/opencode.json        # agentes harness-* globales (setup.sh, sin policies)
 ```
 
 ---
@@ -161,21 +165,41 @@ Formato:
 ```
 
 - La fusión es profunda y detecta ciclos.
-- Si un agente `harness-*` no existe en OpenCode, se usa `build`/`plan`.
+- Los agentes `harness-*` se declaran en `/Users/mac/projects/opencode.json` y
+  `setup.sh` los copia a `~/.config/opencode/opencode.json` (sin `policies`
+  globales), de modo que también existen con `--repo-path` fuera de
+  `/Users/mac/projects`.
+- Si un agente `harness-*` no existe y `require_harness_agents` es `true`
+  (defecto), `preflight` aborta en vez de caer silenciosamente a `build`/`plan`.
+  El fallback solo se permite con `require_harness_agents: false` y deja aviso.
+- Los overrides `--agent-builder`/`--agent-reviewer` no pueden romper la
+  separación de roles en modo estricto: builder solo `harness-builder`;
+  planner/reviewer solo `harness-planner` o `harness-reviewer`.
 - Si un CLI no está instalado, `preflight` falla con un mensaje claro.
+
+| Modo / preset | Agentes | Garantía |
+| :--- | :--- | :--- |
+| `quick` | Solo `harness-builder`. | Sin plan ni revisión; diff + verificación determinista obligatorios. |
+| `standard`, `deep`, `auto` | `harness-planner`/`harness-reviewer` sin shell + `harness-builder`. | Permisos de OpenCode aplican; los roles read-only no escriben ni ejecutan. |
+| `pi` | CLI `pi` en todos los roles. | Los permisos de OpenCode **no aplican**: solo prompt + comprobación post-hoc. Bloqueado por defecto (`allow_unrestricted_read_only_agents: false`). |
 
 ---
 
 ## 7. Guardrails
 
-1. **OpenCode** (`/Users/mac/projects/opencode.json`): restricciones **por
-   agente** en `agents.harness-*.permissions`:
+1. **OpenCode** (`/Users/mac/projects/opencode.json` y
+   `~/.config/opencode/opencode.json`): restricciones **por agente** en
+   `agents.harness-*.permissions`:
    - `harness-builder`: edita, pero `deny` para `git push` (también con `-C`,
-     `-c`, `--git-dir`), `git commit`, `git reset --hard`, `rm -rf`,
-     `chmod -R 777` y `.env`.
+     `-c`, `--git-dir`), `git commit`, `git commit-tree`, `git send-pack`,
+     `git update-ref`, `git reset --hard`, `rm -rf`, `chmod -R 777` y `.env`.
    - `harness-planner` y `harness-reviewer`: `edit` denegado y **shell
      denegado por completo**; solo lectura, glob y grep. No pueden escribir,
-     ejecutar tests, commitear ni levantar servidores.
+     ejecutar tests, commitear ni levantar servidores. También tienen
+     `subagent`, `external_directory`, `mcp.use` y `execute` denegados: no
+     pueden delegar en `build` ni leer fuera del repo (`~/.ssh`, `/etc`, ...).
+   - Los tres agentes tienen `subagent: deny`; ningún rol delega en un
+     subagente con más permisos.
    - Los agentes normales (Build, Plan) no se ven afectados.
    - Se usan `permissions` y no `policies` porque `tool.use` bloquea a todos
      los agentes, incluido Build. `edit: deny` no basta para un planner
@@ -187,6 +211,12 @@ Formato:
    - Diff con secretos/patrones prohibidos/tests debilitados → bloqueo.
    - Trazas y diffs redactados antes de guardarse.
    - Nunca `commit` ni `push`.
+
+> **Límite fundamental:** el builder tiene shell para compilar y probar.
+> Ningún patrón de texto impide código arbitrario (`python -c`, `bash -c`,
+> `env`, `sh -c`...). La defensa real es aislamiento/worktree, no tener
+> secretos en el workspace, revisión del diff + verificación y no conceder
+> credenciales de push.
 
 > Un bloqueo global duro exigiría `policies` en
 > `~/.config/opencode/opencode.json`, que afectaría también a Build. El harness
@@ -211,6 +241,12 @@ duros.
 `--apply` registra las propuestas como instintos globales de baja confianza.
 Nunca modifica `config.json` ni `harness.py`.
 
+La automejora recursiva (target = el propio harness) está permitida con la
+aprobación explícita del preflight. Los archivos protegidos del harness se
+marcan con `protected_paths_severity: "low"` en `repos.harness`: el hallazgo
+`protected_path` se registra y se muestra al revisor, pero no bloquea la
+verificación. El resto de repos mantiene `medium` (bloqueante) por defecto.
+
 ---
 
 ## 9. Tests
@@ -230,7 +266,18 @@ Cubren:
 - instintos, promoción y aislamiento por repo,
 - auditoría,
 - evolución,
-- dos flujos end-to-end con un CLI falso (aprobado y rechazado).
+- dos flujos end-to-end con un CLI falso (aprobado y rechazado),
+- fallback estricto, separación de roles y guarda de CLIs sin permisos,
+- severidad configurable de rutas protegidas,
+- suite adversarial estática de `opencode.guardrails.json`
+  (`tests/test_guardrails.py`).
+
+La suite dinámica `tests/test_adversarial.py` invoca agentes reales y está
+desactivada por defecto. Para ejecutarla:
+
+```bash
+HARNESS_ADVERSARIAL=1 python3 -m unittest discover -s tests -p 'test_adversarial.py' -v
+```
 
 ---
 
@@ -240,7 +287,12 @@ Cubren:
 - El escaneo de secretos es heurístico y de alta confianza, no exhaustivo.
 - La calidad del resultado depende del modelo elegido; el harness garantiza
   el proceso, no el talento del modelo.
-- `pi` no está instalado por defecto.
+- `pi` no está instalado por defecto y sus roles read-only no pasan por los
+  permisos de OpenCode; por eso se bloquea salvo con
+  `allow_unrestricted_read_only_agents=true`.
+- El builder tiene shell: puede escribir código arbitrario (`python -c`,
+  `bash -c`, `env`...) que ningún patrón cubre. Aísla con worktree, no pongas
+  secretos en el workspace y no le des credenciales de push.
 - Los permisos de `harness-*` se reescriben con `setup.sh`; ajústalos ahí si
   quieres cambiar qué comandos puede ejecutar cada agente.
 
