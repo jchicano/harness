@@ -171,12 +171,15 @@ Formato:
 1. **OpenCode** (`/Users/mac/projects/opencode.json`): restricciones **por
    agente** en `agents.harness-*.permissions`:
    - `harness-builder`: edita, pero `deny` para `git push` (también con `-C`,
-     `-c`, `--git-dir`), `git reset --hard`, `rm -rf`, `chmod -R 777` y `.env`.
-   - `harness-planner` y `harness-reviewer`: `edit` denegado y las mismas
-     prohibiciones de shell.
+     `-c`, `--git-dir`), `git commit`, `git reset --hard`, `rm -rf`,
+     `chmod -R 777` y `.env`.
+   - `harness-planner` y `harness-reviewer`: `edit` denegado y **shell
+     denegado por completo**; solo lectura, glob y grep. No pueden escribir,
+     ejecutar tests, commitear ni levantar servidores.
    - Los agentes normales (Build, Plan) no se ven afectados.
    - Se usan `permissions` y no `policies` porque `tool.use` bloquea a todos
-     los agentes, incluido Build.
+     los agentes, incluido Build. `edit: deny` no basta para un planner
+     read-only: un comando de shell también puede escribir.
 2. **Harness**:
    - Rama `main`/`master` → aprobación.
    - Árbol sucio → aprobación o `--allow-dirty`.

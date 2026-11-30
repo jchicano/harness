@@ -297,12 +297,18 @@ agentes nativos `build`/`plan` y avisa.
 `/Users/mac/projects/opencode.json`, no en políticas globales:
 
 - `harness-builder`: permite editar/leer/shell, pero deniega `git push`
-  (incluidas variantes `git -C`, `git -c` y `--git-dir`), `git reset --hard`,
-  `rm -rf`, `rm -fr`, `chmod -R 777` y lecturas/copias de `.env`.
-- `harness-planner` y `harness-reviewer`: `edit` denegado, lectura permitida y
-  las mismas prohibiciones de shell.
+  (incluidas variantes `git -C`, `git -c` y `--git-dir`), `git commit`,
+  `git reset --hard`, `rm -rf`, `rm -fr`, `chmod -R 777` y lecturas/copias de
+  `.env`.
+- `harness-planner` y `harness-reviewer`: `edit` denegado y **shell denegado por
+  completo** (solo pueden usar `read`, `glob` y `grep`). Sin shell no pueden
+  escribir archivos, ejecutar tests, hacer commits ni levantar servidores.
 - Los agentes normales (**Build**, Plan, etc.) **no se ven afectados** y pueden
   hacer push como siempre.
+
+`edit: deny` solo bloquea las herramientas de edición; no impide escribir con
+un comando de shell (`cat >`, `python -c`, `git commit`…). Por eso planner y
+reviewer no tienen shell, no solo `edit` denegado.
 
 OpenCode no tiene políticas por agente: `policies` (`tool.use`) bloquea a todos
 los agentes, incluido Build. Por eso estas reglas viven en `permissions` de cada

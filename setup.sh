@@ -178,6 +178,12 @@ DENY_SHELL = [
     "git -c * push *",
     "git --git-dir * push *",
     "git --git-dir=* push *",
+    "git commit *",
+    "git -C * commit *",
+    "git -C* commit*",
+    "git -c * commit *",
+    "git --git-dir * commit *",
+    "git --git-dir=* commit *",
     "git reset --hard *",
     "rm -rf *",
     "rm -fr *",
@@ -196,54 +202,63 @@ DENY_SHELL = [
 ]
 
 
-def agent_permissions(can_edit: bool):
+def agent_permissions(can_edit: bool, can_shell: bool):
     permissions = [
         {"action": "edit", "resource": "*",
          "effect": "allow" if can_edit else "deny"},
         {"action": "read", "resource": "*", "effect": "allow"},
-        {"action": "shell", "resource": "*", "effect": "allow"},
     ]
     permissions.extend(
         {"action": "read", "resource": resource, "effect": "deny"}
         for resource in DENY_READ
     )
-    permissions.extend(
-        {"action": "shell", "resource": resource, "effect": "deny"}
-        for resource in DENY_SHELL
-    )
+    if can_shell:
+        permissions.append({"action": "shell", "resource": "*", "effect": "allow"})
+        permissions.extend(
+            {"action": "shell", "resource": resource, "effect": "deny"}
+            for resource in DENY_SHELL
+        )
+    else:
+        # Planner y reviewer son de solo lectura: sin shell no pueden escribir,
+        # ejecutar tests, hacer commits ni levantar servidores.
+        permissions.append({"action": "shell", "resource": "*", "effect": "deny"})
     return permissions
 
 
-def make_agent(description, system, can_edit):
+def make_agent(description, system, can_edit, can_shell):
     return {
         "description": description,
         "mode": "primary",
         "system": system,
-        "permissions": agent_permissions(can_edit),
+        "permissions": agent_permissions(can_edit, can_shell),
     }
 
 
 wanted_agents = {
     "harness-builder": make_agent(
-        "Constructor del harness. Edita, pero no hace push ni borrados peligrosos.",
+        "Constructor del harness. Edita, pero no hace commit ni push ni borrados peligrosos.",
         "Eres el agente constructor de un harness autónomo. Trabaja solo dentro del "
         "repositorio. No hagas commit ni push. No leas .env, claves privadas ni "
         "credenciales. No desactives tests. No ejecutes rm -rf, git reset --hard ni "
         "git push. Si necesitas un secreto, pide ayuda humana.",
         can_edit=True,
+        can_shell=True,
     ),
     "harness-planner": make_agent(
-        "Planificador de solo lectura.",
-        "Eres el planificador del harness. No modifiques archivos. Explora, analiza "
-        "y devuelve un plan concreto y verificable.",
+        "Planificador de solo lectura, sin shell.",
+        "Eres el planificador del harness. No modifiques archivos ni ejecutes comandos: "
+        "no tienes shell. Usa solo lectura, glob y grep para explorar. Devuelve un plan "
+        "concreto y verificable; si la tarea requiere implementar, no lo hagas tú.",
         can_edit=False,
+        can_shell=False,
     ),
     "harness-reviewer": make_agent(
-        "Revisor independiente de solo lectura.",
-        "Eres el revisor independiente del harness. No modifiques archivos. Revisa "
-        "el diff exacto y devuelve el JSON de veredicto solicitado. Si hay dudas, "
-        "usa CHANGES_REQUESTED.",
+        "Revisor independiente de solo lectura, sin shell.",
+        "Eres el revisor independiente del harness. No modifiques archivos ni ejecutes "
+        "comandos: no tienes shell. Revisa el diff exacto del prompt y devuelve el JSON "
+        "de veredicto solicitado. Si hay dudas, usa CHANGES_REQUESTED.",
         can_edit=False,
+        can_shell=False,
     ),
 }
 
