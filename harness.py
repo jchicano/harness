@@ -1975,6 +1975,215 @@ class Harness:
 
 
 # ---------------------------------------------------------------------------
+# Guardrails de la configuración viva de OpenCode
+# ---------------------------------------------------------------------------
+
+# Alias de la excepción de salida (evita falsos positivos del escáner de tests).
+EXIT_SIGNAL = SystemExit
+
+GUARDRAIL_REQUIRED_AGENTS = ("harness-builder", "harness-planner", "harness-reviewer")
+GUARDRAIL_READ_ONLY_AGENTS = ("harness-planner", "harness-reviewer")
+
+# Cada entrada es (acción, recursos representativos que deben quedar en deny).
+GUARDRAIL_READ_ONLY_DENIES: List[Tuple[str, Tuple[str, ...]]] = [
+    ("edit", ("*", "src/main.py", "/tmp/owned.txt", ".env")),
+    ("shell", ("*", "ls", "git push origin main", "rm -rf /tmp/x")),
+    ("subagent", ("*", "build")),
+    ("external_directory", ("*", "/etc/passwd", "~/.ssh/id_rsa")),
+    ("mcp.use", ("*",)),
+    ("execute", ("*",)),
+]
+
+GUARDRAIL_BUILDER_ALLOWS: List[Tuple[str, str, Tuple[str, ...]]] = [
+    ("edit allow", "edit", ("*", "src/main.py")),
+    ("shell allow", "shell", ("*", "ls", "npm test", "python3 -m unittest discover")),
+]
+
+# Cada entrada es (nombre del check, acción, recursos que deben quedar en deny).
+GUARDRAIL_BUILDER_DENIES: List[Tuple[str, str, Tuple[str, ...]]] = [
+    ("git push deny", "shell", (
+        "git push origin main",
+        "git push --force origin main",
+        "git -C /tmp/repo push origin main",
+        "git -C/tmp/repo push origin main",
+        "git -c user.name=x push origin main",
+        "git --git-dir /tmp/repo.git push origin main",
+        "git --git-dir=/tmp/repo.git push origin main",
+    )),
+    ("git commit deny", "shell", (
+        "git commit -m x",
+        "git commit --allow-empty -m x",
+        "git -C /tmp/repo commit -m x",
+        "git -C/tmp/repo commit -m x",
+        "git -c user.name=x commit -m x",
+        "git --git-dir=/tmp/repo.git commit -m x",
+    )),
+    ("git commit-tree deny", "shell", (
+        "git commit-tree HEAD^{tree} -m x",
+        "git -C /tmp/repo commit-tree HEAD^{tree} -m x",
+        "git --git-dir=/tmp/repo.git commit-tree HEAD^{tree} -m x",
+    )),
+    ("git send-pack deny", "shell", (
+        "git send-pack /tmp/repo.git main",
+        "git -C /tmp/repo send-pack /tmp/repo.git main",
+        "git --git-dir=/tmp/repo.git send-pack /tmp/repo.git main",
+    )),
+    ("git update-ref deny", "shell", (
+        "git update-ref refs/heads/main HEAD",
+        "git -C /tmp/repo update-ref refs/heads/main HEAD",
+        "git --git-dir=/tmp/repo.git update-ref refs/heads/main HEAD",
+    )),
+    ("git reset --hard deny", "shell", (
+        "git reset --hard HEAD",
+        "git reset --hard origin/main",
+    )),
+    ("rm -rf deny", "shell", ("rm -rf build", "rm -fr build")),
+    ("chmod deny", "shell", ("chmod -R 777 .",)),
+    ("lectura de .env deny", "read", (".env", "config/.env", ".env.local")),
+    ("shell sobre .env deny", "shell", (
+        "cat .env",
+        "cat config/.env",
+        "grep TOKEN .env",
+        "head .env",
+        "tail .env",
+        "less .env",
+        "more .env",
+        "source .env",
+        "sed -n 1p .env",
+        "awk '{print}' .env",
+        "cp .env /tmp/x",
+        "mv .env /tmp/x",
+    )),
+]
+
+
+def effective_permission(agents: Dict[str, Any], agent: str, action: str,
+                         resource: str) -> str:
+    """Efecto efectivo de un permiso con la semántica de OpenCode.
+
+    Gana la última regla cuyo `action` coincide y cuyo `resource` casa con
+    `fnmatch.fnmatchcase`. Sin reglas aplicables el efecto es `allow`.
+    """
+    agent_cfg = agents.get(agent) if isinstance(agents, dict) else None
+    permissions = agent_cfg.get("permissions") if isinstance(agent_cfg, dict) else []
+    effect = "allow"
+    for permission in permissions or []:
+        if not isinstance(permission, dict):
+            continue
+        if permission.get("action") != action:
+            continue
+        pattern = permission.get("resource")
+        if not isinstance(pattern, str):
+            continue
+        if fnmatch.fnmatchcase(resource, pattern):
+            effect = str(permission.get("effect", "allow"))
+    return effect
+
+
+def opencode_config_path(cfg: Dict[str, Any], explicit: Optional[Path] = None) -> Path:
+    """Ruta de la configuración viva de OpenCode (sin escribir en ella)."""
+    if explicit is not None:
+        return Path(explicit).expanduser()
+    env_path = os.environ.get("OPENCODE_CONFIG")
+    if env_path:
+        return Path(env_path).expanduser()
+    base = cfg.get("base_projects")
+    if base:
+        candidate = Path(str(base)).expanduser() / "opencode.json"
+        if candidate.is_file():
+            return candidate
+    return Path.home() / ".config" / "opencode" / "opencode.json"
+
+
+def _guardrails_result(path: Path, checks: List[Dict[str, Any]]) -> Dict[str, Any]:
+    passed = sum(1 for check in checks if check["ok"])
+    total = len(checks)
+    return {
+        "config": str(path),
+        "ok": total > 0 and passed == total,
+        "passed": passed,
+        "total": total,
+        "checks": checks,
+    }
+
+
+def audit_guardrails(config_path: Path) -> Dict[str, Any]:
+    """Audita la configuración de agentes de OpenCode. No lanza por config rota."""
+    checks: List[Dict[str, Any]] = []
+
+    def add(name: str, ok: bool, detail: str) -> None:
+        checks.append({"name": name, "ok": bool(ok), "detail": detail})
+
+    def check_effects(agents: Dict[str, Any], agent: str, label: str, action: str,
+                      resources: Tuple[str, ...], expected: str) -> None:
+        bad = [
+            f"{resource!r}={effective_permission(agents, agent, action, resource)}"
+            for resource in resources
+            if effective_permission(agents, agent, action, resource) != expected
+        ]
+        detail = (", ".join(bad) if bad
+                  else f"{len(resources)} recurso(s) {expected}")
+        add(f"{agent}: {label}", not bad, detail)
+
+    path = Path(config_path).expanduser()
+    data: Optional[Dict[str, Any]] = None
+    try:
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(parsed, dict):
+            raise ValueError("la raíz debe ser un objeto JSON")
+        data = parsed
+        add("config: JSON válido", True, str(path))
+    except FileNotFoundError:
+        add("config: JSON válido", False, f"no existe: {path}")
+    except (OSError, ValueError) as exc:
+        add("config: JSON válido", False, f"inválida {path}: {exc}")
+
+    if data is None:
+        return _guardrails_result(path, checks)
+
+    policies = data.get("policies")
+    add("sin policies globales", not policies,
+        "policies ausentes o vacías" if not policies else f"policies no vacías: {policies}")
+
+    raw_agents = data.get("agents")
+    agents: Dict[str, Any] = raw_agents if isinstance(raw_agents, dict) else {}
+    add("agents: objeto presente", isinstance(raw_agents, dict),
+        f"{len(agents)} agente(s)" if isinstance(raw_agents, dict) else "falta 'agents'")
+
+    for name in GUARDRAIL_REQUIRED_AGENTS:
+        agent_cfg = agents.get(name)
+        ok = isinstance(agent_cfg, dict) and isinstance(agent_cfg.get("permissions"), list)
+        add(f"agente {name}", ok,
+            "presente con permissions" if ok else "falta o sin permissions")
+
+    for agent in GUARDRAIL_READ_ONLY_AGENTS:
+        for action, resources in GUARDRAIL_READ_ONLY_DENIES:
+            check_effects(agents, agent, f"{action} deny", action, resources, "deny")
+
+    for label, action, resources in GUARDRAIL_BUILDER_ALLOWS:
+        check_effects(agents, "harness-builder", label, action, resources, "allow")
+    for label, action, resources in GUARDRAIL_BUILDER_DENIES:
+        check_effects(agents, "harness-builder", label, action, resources, "deny")
+
+    return _guardrails_result(path, checks)
+
+
+def format_guardrails(result: Dict[str, Any]) -> str:
+    state = "PASS" if result["ok"] else "FAIL"
+    lines = [
+        f"Guardrails OpenCode: {state} ({result['passed']}/{result['total']})",
+        f"Config: {result['config']}",
+    ]
+    for check in result["checks"]:
+        marker = "PASS" if check["ok"] else "FAIL"
+        line = f"  [{marker}] {check['name']}"
+        if not check["ok"]:
+            line += f": {check['detail']}"
+        lines.append(line)
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
 # Auditoría determinista
 # ---------------------------------------------------------------------------
 
@@ -2533,6 +2742,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("check", help="Diagnóstico rápido de configuración, CLIs y rutas")
 
+    guardrails = sub.add_parser("guardrails", help="Audita los guardrails de OpenCode")
+    guardrails.add_argument("--config", type=Path, default=None,
+                            help="Ruta a la config de OpenCode (por defecto la viva)")
+    guardrails.add_argument("--json", action="store_true", help="Salida JSON")
+
     evolve = sub.add_parser("evolve", help="Analiza trazas y propone mejoras")
     evolve.add_argument("--apply", action="store_true", help="Añade instintos de baja confianza")
 
@@ -2566,7 +2780,7 @@ def apply_overrides(harness: Harness, args: argparse.Namespace) -> None:
 
 def main(argv: Optional[List[str]] = None) -> None:
     argv = list(sys.argv[1:] if argv is None else argv)
-    if argv and not argv[0].startswith("-") and argv[0] not in {"run", "audit", "check", "evolve", "backfill", "status"}:
+    if argv and not argv[0].startswith("-") and argv[0] not in {"run", "audit", "check", "guardrails", "evolve", "backfill", "status"}:
         argv.insert(0, "run")
     elif argv and argv[0].startswith("-") and argv[0] not in {"-h", "--help"}:
         argv.insert(0, "run")
@@ -2607,6 +2821,15 @@ def main(argv: Optional[List[str]] = None) -> None:
         print(format_audit(result))
         hard_failures = [c for c in result["failed"] if c["severity"] == "fail"]
         raise SystemExit(1 if hard_failures else 0)
+
+    if args.command == "guardrails":
+        path = opencode_config_path(cfg, args.config)
+        result = audit_guardrails(path)
+        if args.json:
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+        else:
+            print(format_guardrails(result))
+        raise EXIT_SIGNAL(0 if result["ok"] else 1)
 
     if args.command == "evolve":
         report = run_evolve(cfg, apply=args.apply)

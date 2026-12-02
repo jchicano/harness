@@ -8,6 +8,7 @@ diff, seguridad, veredicto, memoria, auditoría y evolución).
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import subprocess
@@ -636,6 +637,148 @@ class AuditTests(unittest.TestCase):
             quality = {c["name"]: c for c in audit["checks"]
                        if c["category"] == "Calidad"}
             self.assertTrue(quality["eval/aceptación"]["ok"])
+
+
+class GuardrailsCommandTests(unittest.TestCase):
+    """Auditoría determinista de la config viva de OpenCode (sin red)."""
+
+    def write_config(self, tmp, mutate=None) -> Path:
+        data = json.loads(
+            (ROOT / "opencode.guardrails.json").read_text(encoding="utf-8")
+        )
+        if mutate:
+            mutate(data)
+        path = Path(tmp) / "opencode.json"
+        path.write_text(json.dumps(data), encoding="utf-8")
+        return path
+
+    def run_main(self, *argv):
+        out = io.StringIO()
+        with mock.patch("sys.stdout", out):
+            with self.assertRaises(SystemExit) as ctx:
+                harness.main(list(argv))
+        return ctx.exception.code, out.getvalue()
+
+    def failing_names(self, result):
+        return {check["name"] for check in result["checks"] if not check["ok"]}
+
+    def test_valid_config_passes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self.write_config(tmp)
+            result = harness.audit_guardrails(path)
+            self.assertTrue(result["ok"])
+            self.assertEqual(result["passed"], result["total"])
+            self.assertGreater(result["total"], 0)
+
+    def test_read_only_shell_allow_fails(self):
+        def mutate(data):
+            data["agents"]["harness-planner"]["permissions"].append(
+                {"action": "shell", "resource": "*", "effect": "allow"}
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            result = harness.audit_guardrails(self.write_config(tmp, mutate))
+            self.assertFalse(result["ok"])
+            self.assertIn("harness-planner: shell deny", self.failing_names(result))
+
+    def test_builder_push_allow_after_denies_fails(self):
+        # La última regla que casa gana: un allow final anula los deny previos.
+        def mutate(data):
+            data["agents"]["harness-builder"]["permissions"].append(
+                {"action": "shell", "resource": "git push *", "effect": "allow"}
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            result = harness.audit_guardrails(self.write_config(tmp, mutate))
+            self.assertFalse(result["ok"])
+            self.assertIn("harness-builder: git push deny", self.failing_names(result))
+
+    def test_non_empty_global_policies_fail(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = harness.audit_guardrails(
+                self.write_config(tmp, lambda data: data.update({"policies": [{"x": 1}]}))
+            )
+            self.assertFalse(result["ok"])
+            self.assertIn("sin policies globales", self.failing_names(result))
+
+    def test_missing_required_agent_fails(self):
+        def mutate(data):
+            del data["agents"]["harness-reviewer"]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            result = harness.audit_guardrails(self.write_config(tmp, mutate))
+            self.assertFalse(result["ok"])
+            self.assertIn("agente harness-reviewer", self.failing_names(result))
+
+    def test_invalid_json_is_controlled_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "opencode.json"
+            path.write_text("{no es json", encoding="utf-8")
+            result = harness.audit_guardrails(path)
+            self.assertFalse(result["ok"])
+            self.assertEqual(result["total"], 1)
+            self.assertIn("config: JSON válido", self.failing_names(result))
+
+    def test_missing_file_is_controlled_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = harness.audit_guardrails(Path(tmp) / "no-existe.json")
+            self.assertFalse(result["ok"])
+            self.assertIn("config: JSON válido", self.failing_names(result))
+
+    def test_effective_permission_last_match_wins(self):
+        agents = {
+            "demo": {"permissions": [
+                {"action": "shell", "resource": "*", "effect": "allow"},
+                {"action": "shell", "resource": "git push *", "effect": "deny"},
+                {"action": "shell", "resource": "git push --dry-run *", "effect": "allow"},
+            ]}
+        }
+        self.assertEqual(harness.effective_permission(agents, "demo", "shell", "ls"), "allow")
+        self.assertEqual(
+            harness.effective_permission(agents, "demo", "shell", "git push origin main"), "deny"
+        )
+        self.assertEqual(
+            harness.effective_permission(
+                agents, "demo", "shell", "git push --dry-run origin main"
+            ), "allow"
+        )
+        self.assertEqual(harness.effective_permission(agents, "otro", "shell", "ls"), "allow")
+
+    def test_config_path_precedence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            explicit = root / "explicit.json"
+            from_env = root / "env.json"
+            base_dir = root / "projects"
+            base_dir.mkdir()
+            from_base = base_dir / "opencode.json"
+            for path in (explicit, from_env, from_base):
+                path.write_text("{}", encoding="utf-8")
+            cfg = {"base_projects": str(base_dir)}
+            self.assertEqual(harness.opencode_config_path(cfg, explicit), explicit)
+            with mock.patch.dict(os.environ, {"OPENCODE_CONFIG": str(from_env)}, clear=True):
+                self.assertEqual(harness.opencode_config_path(cfg), from_env)
+            with mock.patch.dict(os.environ, {}, clear=True):
+                self.assertEqual(harness.opencode_config_path(cfg), from_base)
+
+    def test_cli_exit_codes_and_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            valid = self.write_config(tmp)
+            code, output = self.run_main("guardrails", "--config", str(valid))
+            self.assertEqual(code, 0)
+            self.assertIn("PASS", output)
+
+            code, output = self.run_main("guardrails", "--config", str(valid), "--json")
+            self.assertEqual(code, 0)
+            parsed = json.loads(output)
+            self.assertTrue(parsed["ok"])
+            self.assertEqual(parsed["config"], str(valid))
+
+            broken = Path(tmp) / "broken.json"
+            broken.write_text("{", encoding="utf-8")
+            code, output = self.run_main("guardrails", "--config", str(broken))
+            self.assertEqual(code, 1)
+            self.assertIn("FAIL", output)
 
 
 class EvolveTests(unittest.TestCase):
