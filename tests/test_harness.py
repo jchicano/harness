@@ -208,6 +208,49 @@ class SecurityTests(unittest.TestCase):
         findings = harness.scan_diff(diff, self.cfg())
         self.assertTrue(any(f["kind"] == "test_weakening" for f in findings))
 
+    def test_xit_inside_exit_calls_is_not_weakening(self):
+        cfg = self.cfg(test_weakening_patterns=["xit("])
+        diff = (
+            '+    raise SystemExit(f"fallo: {reason}")\n'
+            "+    sys.exit(2)\n"
+            '+    raise SystemExit("otro mensaje")\n'
+        )
+        findings = harness.scan_diff(diff, cfg)
+        self.assertFalse(any(f["kind"] == "test_weakening" for f in findings))
+
+    def test_real_xit_is_weakening(self):
+        cfg = self.cfg(test_weakening_patterns=["xit("])
+        diff = '+    xit("pendiente")\n'
+        findings = harness.scan_diff(diff, cfg)
+        weakening = [f for f in findings if f["kind"] == "test_weakening"]
+        self.assertEqual(len(weakening), 1)
+        self.assertEqual(weakening[0]["pattern"], "xit(")
+
+    def test_xit_mixed_with_exit_and_real_xit_is_weakening(self):
+        cfg = self.cfg(test_weakening_patterns=["xit("])
+        diff = "+    sys.exit(1); xit('pendiente')\n"
+        findings = harness.scan_diff(diff, cfg)
+        self.assertTrue(any(f["kind"] == "test_weakening" for f in findings))
+
+    def test_other_weakening_patterns_still_detected(self):
+        cfg = self.cfg(test_weakening_patterns=[
+            "pytest.mark.skip", "pytest.mark.xfail", "@unittest.skip",
+            ".only(", "xit(", "xdescribe(", "it.skip(", "test.skip(",
+        ])
+        diff = (
+            "+@pytest.mark.skip\n"
+            "+@pytest.mark.xfail\n"
+            "+@unittest.skip('x')\n"
+            "+    describe.only('x')\n"
+            "+    it.skip('x')\n"
+            "+    test.skip('x')\n"
+            "+    xdescribe('x')\n"
+            "+    xit('x')\n"
+        )
+        findings = harness.scan_diff(diff, cfg)
+        patterns = {f["pattern"] for f in findings if f["kind"] == "test_weakening"}
+        self.assertEqual(patterns, set(cfg["test_weakening_patterns"]))
+
     def test_warn_pattern_is_low(self):
         diff = "+console.log('x')\n"
         findings = harness.scan_diff(diff, self.cfg())
@@ -1118,7 +1161,9 @@ class LiveStatusTests(unittest.TestCase):
 class IntegrationTests(unittest.TestCase):
     """Flujo completo con un CLI falso: sin red ni modelos reales."""
 
-    def _setup(self, review_verdict: str = "APPROVED", max_review_rounds: int = 0):
+    def _setup(self, review_verdict: str = "APPROVED", max_review_rounds: int = 0,
+               failing_first: bool = False, max_verify_retries: int = 0,
+               post_verify_verdict: str = "APPROVED"):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
@@ -1143,6 +1188,29 @@ class IntegrationTests(unittest.TestCase):
             "Implementa y prueba.", encoding="utf-8"
         )
 
+        good_body = (
+            "    open('calc.py', 'w').write('def mul(a, b):\\n"
+            "    \"\"\"Multiplica.\"\"\"\\n    return a * b\\n')\n"
+            "    os.makedirs('tests', exist_ok=True)\n"
+            "    open('tests/test_calc.py', 'w').write(\n"
+            "        'import unittest\\nfrom calc import mul\\n'\n"
+            "        'class T(unittest.TestCase):\\n'\n"
+            "        '    def test_mul(self):\\n'\n"
+            "        '        self.assertEqual(mul(2, 3), 6)\\n')\n"
+        )
+        bad_body = (
+            "    open('calc.py', 'w').write('def mul(a, b):\\n    return a + b\\n')\n"
+            "    os.makedirs('tests', exist_ok=True)\n"
+            "    open('tests/test_calc.py', 'w').write(\n"
+            "        'import unittest\\nfrom calc import mul\\n'\n"
+            "        'class T(unittest.TestCase):\\n'\n"
+            "        '    def test_mul(self):\\n'\n"
+            "        '        self.assertEqual(mul(2, 3), 6)\\n')\n"
+        )
+        build_body = bad_body if failing_first else good_body
+        fix_body = good_body if failing_first else ""
+        fix_emit = "    emit('Corregido.')\n" if not failing_first else ""
+
         script = root / "fake_agent.py"
         script.write_text(
             "#!/usr/bin/env python3\n"
@@ -1152,24 +1220,23 @@ class IntegrationTests(unittest.TestCase):
             "    print(json.dumps({'type': 'text', 'part': {'text': text}}), flush=True)\n"
             "if 'FASE 1' in prompt:\n"
             "    emit('Plan: crear calc.py y tests.')\n"
-            "elif 'FASE 2' in prompt or 'FASE 3b' in prompt:\n"
-            "    open('calc.py', 'w').write('def mul(a, b):\\n    return a * b\\n')\n"
-            "    os.makedirs('tests', exist_ok=True)\n"
-            "    open('tests/test_calc.py', 'w').write(\n"
-            "        'import unittest\\nfrom calc import mul\\n'\n"
-            "        'class T(unittest.TestCase):\\n'\n"
-            "        '    def test_mul(self):\\n'\n"
-            "        '        self.assertEqual(mul(2, 3), 6)\\n')\n"
+            "elif 'FASE 2' in prompt:\n"
+            f"{build_body}"
             "    emit('Implementado.')\n"
+            "elif 'FASE 3b' in prompt:\n"
+            f"{good_body}"
+            "    emit('Implementado.')\n"
+            "elif 'FASE 3c' in prompt:\n"
+            f"    emit(json.dumps({{'verdict': {post_verify_verdict!r}, 'summary': 'post', 'findings': []}}))\n"
             "elif 'FASE 3' in prompt:\n"
-            "    emit(json.dumps({'verdict': %r, 'summary': 'auto', 'findings': []}))\n"
+            f"    emit(json.dumps({{'verdict': {review_verdict!r}, 'summary': 'auto', 'findings': []}}))\n"
             "elif 'FASE 4b' in prompt:\n"
-            "    emit('Corregido.')\n"
+            f"{fix_body}"
+            f"{fix_emit}"
             "else:\n"
             "    emit('ok')\n"
             "print(json.dumps({'type': 'step_finish', 'part': {'cost': 0.0, "
-            "'tokens': {'input': 1, 'output': 1}}}), flush=True)\n"
-            % review_verdict,
+            "'tokens': {'input': 1, 'output': 1}}}), flush=True)\n",
             encoding="utf-8",
         )
         script.chmod(0o755)
@@ -1183,7 +1250,7 @@ class IntegrationTests(unittest.TestCase):
             # El CLI falso no es OpenCode; el flag permite probar el flujo sin
             # simular permisos (en producción planner/reviewer exigen opencode).
             "allow_unrestricted_read_only_agents": True,
-            "max_verify_retries": 0,
+            "max_verify_retries": max_verify_retries,
             "max_review_rounds": max_review_rounds,
             "require_clean_tree": True,
             "trace_redaction": True,
@@ -1228,6 +1295,21 @@ class IntegrationTests(unittest.TestCase):
             model_builder=None, model_reviewer=None,
             agent_builder=None, agent_reviewer=None,
         )
+
+    def _run_flow(self, cfg, root):
+        original_runs = harness.RUNS_DIR
+        original_lock = harness.LOCK_PATH
+        harness.RUNS_DIR = root / "runs"
+        harness.LOCK_PATH = harness.RUNS_DIR / ".lock"
+        try:
+            runner = harness.Harness(cfg, self._args())
+            self.addCleanup(runner._heartbeat_stop.set)
+            with self.assertRaises(SystemExit) as ctx:
+                runner.run()
+        finally:
+            harness.RUNS_DIR = original_runs
+            harness.LOCK_PATH = original_lock
+        return runner, ctx.exception
 
     def test_end_to_end_success(self):
         cfg, repo, obsidian, root = self._setup()
@@ -1277,6 +1359,46 @@ class IntegrationTests(unittest.TestCase):
 
         self.assertEqual(ctx.exception.code, 2)
         self.assertEqual(runner.trace["outcome"], "failed_review")
+
+    def test_initial_verify_success_skips_post_verify_review(self):
+        cfg, repo, obsidian, root = self._setup(max_verify_retries=1)
+        runner, exc = self._run_flow(cfg, root)
+
+        self.assertEqual(exc.code, 0)
+        self.assertEqual(runner.trace["outcome"], "success")
+        self.assertNotIn("post_verify_review", runner.trace)
+        self.assertNotIn("fixes", runner.trace["verification"])
+
+    def test_post_verify_review_runs_after_changed_fix(self):
+        cfg, repo, obsidian, root = self._setup(
+            failing_first=True, max_verify_retries=1,
+        )
+        runner, exc = self._run_flow(cfg, root)
+
+        self.assertEqual(exc.code, 0)
+        self.assertEqual(runner.trace["outcome"], "success")
+        fixes = runner.trace["verification"]["fixes"]
+        self.assertEqual(len(fixes), 1)
+        self.assertTrue(fixes[0]["changed"])
+        self.assertNotEqual(fixes[0]["hash_before"], fixes[0]["hash_after"])
+        post = runner.trace["post_verify_review"]
+        self.assertTrue(post["approved"])
+        self.assertEqual(post["diff_hash"], runner.trace["final_diff"]["hash"])
+        phases = [step["phase"] for step in runner.trace["steps"]]
+        self.assertIn("post_verify_review", phases)
+        self.assertEqual(phases.count("post_verify_review"), 1)
+
+    def test_post_verify_review_rejection_fails_closed(self):
+        cfg, repo, obsidian, root = self._setup(
+            failing_first=True, max_verify_retries=1,
+            post_verify_verdict="CHANGES_REQUESTED",
+        )
+        runner, exc = self._run_flow(cfg, root)
+
+        self.assertEqual(exc.code, 2)
+        self.assertEqual(runner.trace["outcome"], "failed_post_verify_review")
+        self.assertFalse(runner.trace["post_verify_review"]["approved"])
+        self.assertTrue(runner.trace["verification"]["ok"])
 
 
 class WorktreeTests(unittest.TestCase):

@@ -488,6 +488,19 @@ def _is_placeholder(value: str) -> bool:
     return any(hint in lowered for hint in PLACEHOLDER_HINTS)
 
 
+def _test_weakening_hit(line: str, pattern: str) -> bool:
+    """Detecta un patrón de debilitamiento sin falsos positivos de salida.
+
+    ``xit(`` es un sufijo de ``SystemExit(`` y ``sys.exit(``. Para ese patrón
+    neutralizamos solo esas llamadas incrustadas antes de comprobar el literal;
+    el resto de patrones se evalúan sin cambios.
+    """
+    if pattern == "xit(":
+        sanitized = line.replace("SystemExit(", "").replace("sys.exit(", "")
+        return pattern in sanitized
+    return pattern in line
+
+
 def scan_diff(diff: str, cfg: Dict[str, Any], changed_files: Optional[List[str]] = None,
               repo_cfg: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
     findings: List[Dict[str, Any]] = []
@@ -514,7 +527,7 @@ def scan_diff(diff: str, cfg: Dict[str, Any], changed_files: Optional[List[str]]
                     "detail": truncate(line.strip(), 200),
                 })
         for pattern in cfg.get("test_weakening_patterns", []):
-            if pattern in line:
+            if _test_weakening_hit(line, pattern):
                 findings.append({
                     "kind": "test_weakening", "severity": "medium", "pattern": pattern,
                     "detail": truncate(line.strip(), 200),
@@ -1401,6 +1414,24 @@ class Harness:
             f"{self._profile_block('reviewer')}"
         )
 
+    def post_verify_review_prompt(self, plan: str, diff: DiffSnapshot) -> str:
+        return (
+            f"{self._context_block()}\n\n"
+            f"PLAN APROBADO:\n{plan or '(modo quick: sin plan)'}\n\n"
+            f"ESTADO GIT:\n{diff.status or '(sin estado)'}\n\n"
+            f"CAMBIO FINAL A REVISAR (tras correcciones de verificación):\n"
+            f"{diff.text or '(diff vacío)'}\n\n"
+            "FASE 3c — REVISIÓN FINAL POST-CORRECCIÓN (SOLO LECTURA).\n"
+            "Revisa el diff final contra la meta después de las correcciones "
+            "aplicadas durante la verificación. Busca bugs reales, casos borde, "
+            "seguridad, tests ausentes o debilitados y código sucio.\n"
+            "Devuelve SOLO un objeto JSON con este esquema:\n"
+            '{"verdict":"APPROVED"|"CHANGES_REQUESTED","summary":"...",'
+            '"findings":[{"severity":"high|medium|low","file":"...","issue":"...","fix":"..."}]}\n'
+            "Si hay dudas, usa CHANGES_REQUESTED."
+            f"{self._profile_block('reviewer')}"
+        )
+
     def refine_prompt(self, verdict: Verdict) -> str:
         findings = json.dumps(verdict.findings, ensure_ascii=False, indent=2)
         return (
@@ -1453,7 +1484,7 @@ class Harness:
                     self.fail("failed_refine", f"La corrección falló: {fix.error}", code=2)
         return verdict
 
-    def verify_loop(self) -> bool:
+    def verify_loop(self) -> Tuple[bool, bool]:
         retries = int(self.cfg.get("max_verify_retries", 2))
         timeout = int(self.cfg.get("command_timeout", 300))
         repo_cfg = self.cfg.get("repos", {}).get(self.repo_name, {})
@@ -1462,6 +1493,7 @@ class Harness:
         all_commands = self.verify_commands + eval_commands
 
         last_logs = ""
+        fix_changed = False
         for attempt in range(retries + 1):
             self.set_phase(f"verify_{attempt + 1}")
             self.log(f"🧪 Verificación (intento {attempt + 1}/{retries + 1})…")
@@ -1491,10 +1523,20 @@ class Harness:
 
             if ok:
                 self.trace["verification"]["ok"] = True
-                return True
+                return True, fix_changed
 
             if attempt < retries:
+                before_hash = diff.hash
                 fix = self.call("builder", self.fix_prompt(logs, findings), f"fix_{attempt + 1}")
+                after_hash = self.current_diff().hash
+                changed = after_hash != before_hash
+                fix_changed = fix_changed or changed
+                self.trace["verification"].setdefault("fixes", []).append({
+                    "attempt": attempt + 1,
+                    "hash_before": before_hash,
+                    "hash_after": after_hash,
+                    "changed": changed,
+                })
                 if not fix.ok:
                     self.trace["errors"].append(f"fix_{attempt + 1}: {fix.error}")
                     break
@@ -1502,7 +1544,7 @@ class Harness:
         self.trace["verification"] = self.trace.get("verification") or {}
         self.trace["verification"]["ok"] = False
         self.trace["verification"]["last_logs"] = truncate(redact(last_logs), 8000)
-        return False
+        return False, fix_changed
 
     # -- resultado ---------------------------------------------------------
 
@@ -1954,7 +1996,8 @@ class Harness:
             else:
                 self.log("   Revisión aprobada.")
 
-        if not self.verify_loop():
+        verified, fix_changed = self.verify_loop()
+        if not verified:
             self.fail("failed_verify", "La verificación determinista no pasó.", code=3)
 
         if self.mode == "deep" and verdict is not None:
@@ -1970,6 +2013,38 @@ class Harness:
             }
             if not final_verdict.approved and not self.args.force:
                 self.fail("failed_final_review", "La revisión final no aprobó el cambio verificado.", code=2)
+        elif verdict is not None and fix_changed:
+            post_diff = self.current_diff()
+            post = self.call(
+                "reviewer",
+                self.post_verify_review_prompt(plan, post_diff),
+                "post_verify_review",
+            )
+            if not post.ok:
+                self.fail(
+                    "failed_post_verify_review",
+                    f"La revisión post-corrección falló: {post.error}",
+                    code=2,
+                )
+            post_verdict = parse_verdict(post.text)
+            self.trace["post_verify_review"] = {
+                "approved": post_verdict.approved,
+                "parsed": post_verdict.parsed,
+                "summary": truncate(redact(post_verdict.summary), 2000),
+                "findings": redact_obj(post_verdict.findings),
+                "diff_hash": post_diff.hash,
+            }
+            if not post_verdict.approved:
+                if self.args.force:
+                    self.log("⚠️  Revisor post-corrección no aprobó, pero --force permite continuar.")
+                    self.trace["forced"] = True
+                else:
+                    self.fail(
+                        "failed_post_verify_review",
+                        "El revisor no aprobó el diff final tras las correcciones de "
+                        f"verificación: {truncate(post_verdict.summary, 1200)}",
+                        code=2,
+                    )
 
         self.record_success(verdict)
 
