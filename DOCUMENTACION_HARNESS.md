@@ -54,7 +54,9 @@ el mapa de recursos externos, ver `RECURSOS_INTEGRADOS.md`.
 │   │   └── <repo>/
 │   │       ├── meta-actual.md          # meta del repo
 │   │       ├── reglas-codigo.md        # reglas del repo
-│   │       └── instintos.md            # instintos del repo
+│   │       ├── instintos.md            # instintos del repo
+│   │       ├── ontologia.json          # fuente de verdad de la ontología
+│   │       └── ontologia.md            # vista legible (generada)
 │   ├── Memoria/
 │   │   ├── reglas-codigo.md            # reglas globales
 │   │   ├── instintos.md                # instintos globales con [repo]
@@ -306,3 +308,85 @@ HARNESS_ADVERSARIAL=1 python3 -m unittest discover -s tests -p 'test_adversarial
 3. Ejecutar `evolve` tras una semana de uso y revisar las propuestas.
 4. Usar worktrees (`--worktree`) o ramas para la automejora del harness; `main`
    está protegido por el guardrail.
+
+---
+
+## 12. Ontología por proyecto
+
+Capa ligera, sin dependencias externas, para hacer explícitos los conceptos del
+proyecto, sus relaciones, mappings, métricas, lineage y certificación.
+
+- **Fuente de verdad:** `<obsidian>/Proyectos/<proyecto>/ontologia.json`.
+- **Vista legible:** `ontologia.md`, regenerada desde el JSON. No editar a mano.
+- El JSON vive en el vault; no se lee de la red ni de una base de datos.
+
+### 12.1 Esquema
+
+```json
+{
+  "version": 1,
+  "project": "demo",
+  "updated_at": "2026-12-09T23:00:00+01:00",
+  "concepts": [
+    {
+      "id": "pedido",
+      "label": "Pedido",
+      "aliases": ["order"],
+      "description": "Solicitud de compra de un cliente.",
+      "tags": ["dominio"]
+    }
+  ],
+  "relations": [
+    {"from": "linea-pedido", "type": "part_of", "to": "pedido", "note": ""}
+  ],
+  "mappings": [
+    {"source": "pedido", "target": "src/pedido.py", "kind": "code", "confidence": 0.9, "note": ""}
+  ],
+  "metrics": [
+    {"id": "pedidos-dia", "label": "Pedidos por día", "unit": "pedidos", "direction": "up", "target": 100, "source": "contador interno"}
+  ],
+  "lineage": [
+    {"entity": "pedido", "derived_from": ["entrevista-cliente"], "source": "human", "run_id": null, "note": ""}
+  ],
+  "certification": {"status": "draft", "certified_by": null, "certified_at": null}
+}
+```
+
+Vocabularios cerrados:
+
+- `relation.type`: `part_of`, `depends_on`, `implements`, `measures`, `owned_by`.
+- `mapping.kind`: `code`, `doc`, `metric`, `run` (con `kind: metric`, el
+  `target` debe ser un `metrics[].id` existente).
+- `metric.direction`: `up`, `down`, `neutral`.
+- `lineage.source`: `human`, `agent`, `run`, `import`.
+- `certification.status`: `draft`, `certified`.
+
+Reglas de validación: `concepts[].id` y `metrics[].id` únicos; `relations.from`
+y `relations.to` deben existir como conceptos; `mappings.source` debe existir
+como concepto; `direction`, `kind`, `type`, `source` y `status` dentro del
+vocabulario; `confidence` entre 0 y 1; `target` numérico o `null`; fechas ISO
+válidas en `updated_at` y `certification.certified_at`; al certificar, `by` y
+`at` son obligatorios.
+
+### 12.2 Comandos
+
+```bash
+python3 harness.py ontology init demo            # crea JSON + Markdown (idempotente)
+python3 harness.py ontology init demo --force    # reinicia el esqueleto
+python3 harness.py ontology show demo            # resumen legible
+python3 harness.py ontology show demo --json     # JSON completo
+python3 harness.py ontology validate demo        # exit 0 OK / 2 errores
+python3 harness.py ontology validate demo --json
+python3 harness.py ontology certify demo --by "Ada"  # exige validate OK y ≥1 concepto
+```
+
+`certify` es idempotente: si ya está certificada no duplica el lineage. Cada
+certificación añade una entrada en `lineage` con `source: human` y la fecha.
+
+### 12.3 Inyección en prompts
+
+`Memory.read_context` añade `Context.ontology` con un resumen compacto
+(proyecto, certificación, conceptos y métricas) que se inserta en la sección
+**ONTOLOGÍA DEL PROYECTO** de los prompts, truncado a 1200 caracteres. Si no
+hay `ontologia.json` o es inválido, se inyecta `(sin ontología)` y el flujo
+continúa con normalidad. No se duplica el Markdown completo.

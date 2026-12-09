@@ -785,6 +785,442 @@ def format_instinct(score: int, seen: int, rule: str, scope: str = "") -> str:
     return f"- [confianza: {score}] [visto: {seen}]{tag} {rule} *(actualizado: {today()})*"
 
 
+# ---------------------------------------------------------------------------
+# Ontología por proyecto (capa ligera, solo stdlib)
+# ---------------------------------------------------------------------------
+
+ONTOLOGY_VERSION = 1
+ONTOLOGY_RELATION_TYPES = {
+    "part_of", "depends_on", "implements", "measures", "owned_by",
+}
+ONTOLOGY_MAPPING_KINDS = {"code", "doc", "metric", "run"}
+ONTOLOGY_METRIC_DIRECTIONS = {"up", "down", "neutral"}
+ONTOLOGY_LINEAGE_SOURCES = {"human", "agent", "run", "import"}
+ONTOLOGY_CERTIFICATION_STATES = {"draft", "certified"}
+ONTOLOGY_PROMPT_LIMIT = 1200
+
+
+def ontology_paths(root: Path, proyecto: str) -> Tuple[Path, Path]:
+    """Devuelve (ontologia.json, ontologia.md) dentro del proyecto del vault."""
+    project_dir = Path(root) / "Proyectos" / proyecto
+    return project_dir / "ontologia.json", project_dir / "ontologia.md"
+
+
+def empty_ontology(proyecto: str) -> Dict[str, Any]:
+    """Esqueleto válido y vacío: no inventa datos del proyecto."""
+    return {
+        "version": ONTOLOGY_VERSION,
+        "project": proyecto,
+        "updated_at": now_iso(),
+        "concepts": [],
+        "relations": [],
+        "mappings": [],
+        "metrics": [],
+        "lineage": [],
+        "certification": {
+            "status": "draft",
+            "certified_by": None,
+            "certified_at": None,
+        },
+    }
+
+
+def load_ontology(root: Path, proyecto: str) -> Tuple[Optional[Dict[str, Any]], str]:
+    """Carga ontologia.json. Devuelve (data, error); error vacío si todo va bien."""
+    json_path, _ = ontology_paths(root, proyecto)
+    if not json_path.exists():
+        return None, f"no existe {json_path}"
+    try:
+        data = json.loads(json_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return None, f"JSON inválido en {json_path}: {exc}"
+    return data, ""
+
+
+def _ontology_iso_error(value: Any) -> Optional[str]:
+    if not isinstance(value, str) or not value.strip():
+        return "fecha ausente o no textual"
+    if _parse_iso(value) is None:
+        return f"fecha mal formada: {value!r}"
+    return None
+
+
+def _ontology_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _ontology_str_list(value: Any) -> bool:
+    return isinstance(value, list) and all(isinstance(item, str) for item in value)
+
+
+def validate_ontology(data: Any) -> List[str]:
+    """Validación determinista del esquema. Devuelve una lista de errores."""
+    errors: List[str] = []
+    if not isinstance(data, dict):
+        return ["la ontología debe ser un objeto JSON"]
+
+    version = data.get("version")
+    if isinstance(version, bool) or not isinstance(version, int):
+        errors.append("version debe ser un entero")
+    elif version != ONTOLOGY_VERSION:
+        errors.append(
+            f"version no soportada: {version} (esperado {ONTOLOGY_VERSION})"
+        )
+
+    project = data.get("project")
+    if not isinstance(project, str) or not project.strip():
+        errors.append("project debe ser un texto no vacío")
+
+    updated_error = _ontology_iso_error(data.get("updated_at"))
+    if updated_error:
+        errors.append(f"updated_at: {updated_error}")
+
+    # -- concepts ---------------------------------------------------------
+    concepts = data.get("concepts")
+    if not isinstance(concepts, list):
+        errors.append("concepts debe ser una lista")
+        concepts = []
+    concept_ids: set = set()
+    for index, concept in enumerate(concepts):
+        tag = f"concepts[{index}]"
+        if not isinstance(concept, dict):
+            errors.append(f"{tag} debe ser un objeto")
+            continue
+        cid = concept.get("id")
+        if not isinstance(cid, str) or not cid.strip():
+            errors.append(f"{tag}.id debe ser un texto no vacío")
+        elif cid in concept_ids:
+            errors.append(f"id de concepto duplicado: {cid}")
+        else:
+            concept_ids.add(cid)
+        label = concept.get("label")
+        if not isinstance(label, str) or not label.strip():
+            errors.append(f"{tag}.label debe ser un texto no vacío")
+        if not _ontology_str_list(concept.get("aliases")):
+            errors.append(f"{tag}.aliases debe ser una lista de textos")
+        if not isinstance(concept.get("description"), str):
+            errors.append(f"{tag}.description debe ser un texto")
+        if not _ontology_str_list(concept.get("tags")):
+            errors.append(f"{tag}.tags debe ser una lista de textos")
+
+    # -- metrics ----------------------------------------------------------
+    metrics = data.get("metrics")
+    if not isinstance(metrics, list):
+        errors.append("metrics debe ser una lista")
+        metrics = []
+    metric_ids: set = set()
+    for index, metric in enumerate(metrics):
+        tag = f"metrics[{index}]"
+        if not isinstance(metric, dict):
+            errors.append(f"{tag} debe ser un objeto")
+            continue
+        mid = metric.get("id")
+        if not isinstance(mid, str) or not mid.strip():
+            errors.append(f"{tag}.id debe ser un texto no vacío")
+        elif mid in metric_ids:
+            errors.append(f"id de métrica duplicado: {mid}")
+        else:
+            metric_ids.add(mid)
+        label = metric.get("label")
+        if not isinstance(label, str) or not label.strip():
+            errors.append(f"{tag}.label debe ser un texto no vacío")
+        if not isinstance(metric.get("unit"), str):
+            errors.append(f"{tag}.unit debe ser un texto")
+        if metric.get("direction") not in ONTOLOGY_METRIC_DIRECTIONS:
+            errors.append(
+                f"{tag}.direction inválida: {metric.get('direction')!r} "
+                f"(usa {sorted(ONTOLOGY_METRIC_DIRECTIONS)})"
+            )
+        target = metric.get("target")
+        if target is not None and not _ontology_number(target):
+            errors.append(f"{tag}.target debe ser un número o null")
+        if not isinstance(metric.get("source"), str) or not metric["source"].strip():
+            errors.append(f"{tag}.source debe ser un texto no vacío")
+
+    # -- relations --------------------------------------------------------
+    relations = data.get("relations")
+    if not isinstance(relations, list):
+        errors.append("relations debe ser una lista")
+        relations = []
+    for index, relation in enumerate(relations):
+        tag = f"relations[{index}]"
+        if not isinstance(relation, dict):
+            errors.append(f"{tag} debe ser un objeto")
+            continue
+        for endpoint in ("from", "to"):
+            value = relation.get(endpoint)
+            if not isinstance(value, str) or not value.strip():
+                errors.append(f"{tag}.{endpoint} debe ser un texto no vacío")
+            elif value not in concept_ids:
+                errors.append(
+                    f"{tag}.{endpoint} referencia un concepto inexistente: {value}"
+                )
+        rtype = relation.get("type")
+        if rtype not in ONTOLOGY_RELATION_TYPES:
+            errors.append(
+                f"{tag}.type inválido: {rtype!r} "
+                f"(usa {sorted(ONTOLOGY_RELATION_TYPES)})"
+            )
+        if not isinstance(relation.get("note"), str):
+            errors.append(f"{tag}.note debe ser un texto")
+
+    # -- mappings ---------------------------------------------------------
+    mappings = data.get("mappings")
+    if not isinstance(mappings, list):
+        errors.append("mappings debe ser una lista")
+        mappings = []
+    for index, mapping in enumerate(mappings):
+        tag = f"mappings[{index}]"
+        if not isinstance(mapping, dict):
+            errors.append(f"{tag} debe ser un objeto")
+            continue
+        source = mapping.get("source")
+        if not isinstance(source, str) or not source.strip():
+            errors.append(f"{tag}.source debe ser un texto no vacío")
+        elif source not in concept_ids:
+            errors.append(
+                f"{tag}.source referencia un concepto inexistente: {source}"
+            )
+        target = mapping.get("target")
+        if not isinstance(target, str) or not target.strip():
+            errors.append(f"{tag}.target debe ser un texto no vacío")
+        kind = mapping.get("kind")
+        if kind not in ONTOLOGY_MAPPING_KINDS:
+            errors.append(
+                f"{tag}.kind inválido: {kind!r} "
+                f"(usa {sorted(ONTOLOGY_MAPPING_KINDS)})"
+            )
+        elif kind == "metric" and isinstance(target, str) and target.strip():
+            if target not in metric_ids:
+                errors.append(
+                    f"{tag}.target referencia una métrica inexistente: {target}"
+                )
+        confidence = mapping.get("confidence")
+        if not _ontology_number(confidence) or not (0.0 <= float(confidence) <= 1.0):
+            errors.append(f"{tag}.confidence debe ser un número entre 0 y 1")
+        if not isinstance(mapping.get("note"), str):
+            errors.append(f"{tag}.note debe ser un texto")
+
+    # -- lineage ----------------------------------------------------------
+    lineage = data.get("lineage")
+    if not isinstance(lineage, list):
+        errors.append("lineage debe ser una lista")
+        lineage = []
+    for index, entry in enumerate(lineage):
+        tag = f"lineage[{index}]"
+        if not isinstance(entry, dict):
+            errors.append(f"{tag} debe ser un objeto")
+            continue
+        entity = entry.get("entity")
+        if not isinstance(entity, str) or not entity.strip():
+            errors.append(f"{tag}.entity debe ser un texto no vacío")
+        if not _ontology_str_list(entry.get("derived_from")):
+            errors.append(f"{tag}.derived_from debe ser una lista de textos")
+        source = entry.get("source")
+        if source not in ONTOLOGY_LINEAGE_SOURCES:
+            errors.append(
+                f"{tag}.source inválido: {source!r} "
+                f"(usa {sorted(ONTOLOGY_LINEAGE_SOURCES)})"
+            )
+        run_id = entry.get("run_id")
+        if run_id is not None and not isinstance(run_id, str):
+            errors.append(f"{tag}.run_id debe ser un texto o null")
+        if not isinstance(entry.get("note"), str):
+            errors.append(f"{tag}.note debe ser un texto")
+
+    # -- certification ----------------------------------------------------
+    certification = data.get("certification")
+    if not isinstance(certification, dict):
+        errors.append("certification debe ser un objeto")
+        certification = {}
+    status = certification.get("status")
+    if status not in ONTOLOGY_CERTIFICATION_STATES:
+        errors.append(
+            f"certification.status inválido: {status!r} "
+            f"(usa {sorted(ONTOLOGY_CERTIFICATION_STATES)})"
+        )
+    certified_by = certification.get("certified_by")
+    if certified_by is not None and not isinstance(certified_by, str):
+        errors.append("certification.certified_by debe ser un texto o null")
+    certified_at = certification.get("certified_at")
+    if certified_at is not None:
+        cert_error = _ontology_iso_error(certified_at)
+        if cert_error:
+            errors.append(f"certification.certified_at: {cert_error}")
+    if status == "certified":
+        if not isinstance(certified_by, str) or not certified_by.strip():
+            errors.append("certification.certified_by es obligatorio al certificar")
+        if certified_at is None:
+            errors.append("certification.certified_at es obligatorio al certificar")
+
+    return errors
+
+
+def render_ontology_markdown(data: Dict[str, Any]) -> str:
+    """Vista legible generada desde el JSON (no editar a mano)."""
+    project = str(data.get("project", ""))
+    certification = data.get("certification") or {}
+    status = certification.get("status", "draft")
+    cert_by = certification.get("certified_by")
+    cert_at = certification.get("certified_at")
+    cert_line = f"{status}"
+    if status == "certified" and cert_by:
+        cert_line += f" por {cert_by}"
+        if cert_at:
+            cert_line += f" ({cert_at})"
+
+    lines = [
+        f"# Ontología — {project}",
+        "",
+        "> Vista legible generada desde `ontologia.json`. No editar a mano.",
+        "",
+        f"- Versión: {data.get('version', ONTOLOGY_VERSION)}",
+        f"- Proyecto: {project}",
+        f"- Actualizada: {data.get('updated_at', '')}",
+        f"- Certificación: {cert_line}",
+        "",
+        "## Conceptos",
+        "",
+    ]
+    concepts = data.get("concepts") or []
+    if concepts:
+        for concept in concepts:
+            concept = concept if isinstance(concept, dict) else {}
+            aliases = concept.get("aliases") or []
+            tags = concept.get("tags") or []
+            extra = []
+            if aliases:
+                extra.append("alias: " + ", ".join(str(a) for a in aliases))
+            if tags:
+                extra.append("tags: " + ", ".join(str(t) for t in tags))
+            suffix = f" — {' · '.join(extra)}" if extra else ""
+            lines.append(
+                f"- `{concept.get('id', '')}` — {concept.get('label', '')}"
+                f"{suffix}"
+            )
+            description = concept.get("description") or ""
+            if description:
+                lines.append(f"  - {description}")
+    else:
+        lines.append("_(sin conceptos)_")
+    lines.extend(["", "## Relaciones", ""])
+    relations = data.get("relations") or []
+    if relations:
+        for relation in relations:
+            relation = relation if isinstance(relation, dict) else {}
+            note = f" — {relation['note']}" if relation.get("note") else ""
+            lines.append(
+                f"- `{relation.get('from', '')}` "
+                f"{relation.get('type', '')} `{relation.get('to', '')}`{note}"
+            )
+    else:
+        lines.append("_(sin relaciones)_")
+    lines.extend(["", "## Mappings", ""])
+    mappings = data.get("mappings") or []
+    if mappings:
+        for mapping in mappings:
+            mapping = mapping if isinstance(mapping, dict) else {}
+            note = f" — {mapping['note']}" if mapping.get("note") else ""
+            lines.append(
+                f"- `{mapping.get('source', '')}` → `{mapping.get('target', '')}` "
+                f"({mapping.get('kind', '')}, confianza {mapping.get('confidence', '')})"
+                f"{note}"
+            )
+    else:
+        lines.append("_(sin mappings)_")
+    lines.extend(["", "## Métricas", ""])
+    metrics = data.get("metrics") or []
+    if metrics:
+        for metric in metrics:
+            metric = metric if isinstance(metric, dict) else {}
+            target = metric.get("target")
+            target_line = "" if target is None else f", objetivo {target}"
+            lines.append(
+                f"- `{metric.get('id', '')}` — {metric.get('label', '')} "
+                f"({metric.get('unit', '')}, {metric.get('direction', '')}"
+                f"{target_line}; fuente: {metric.get('source', '')})"
+            )
+    else:
+        lines.append("_(sin métricas)_")
+    lines.extend(["", "## Lineage", ""])
+    lineage = data.get("lineage") or []
+    if lineage:
+        for entry in lineage:
+            entry = entry if isinstance(entry, dict) else {}
+            derived = ", ".join(str(d) for d in (entry.get("derived_from") or []))
+            run_id = entry.get("run_id")
+            run_line = f", run {run_id}" if run_id else ""
+            note = f" — {entry['note']}" if entry.get("note") else ""
+            lines.append(
+                f"- `{entry.get('entity', '')}` ← [{derived}] "
+                f"({entry.get('source', '')}{run_line}){note}"
+            )
+    else:
+        lines.append("_(sin lineage)_")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def ontology_prompt_text(data: Dict[str, Any]) -> str:
+    """Resumen compacto de la ontología para inyectar en los prompts."""
+    if not isinstance(data, dict):
+        return "(sin ontología)"
+    project = str(data.get("project", "")).strip() or "(sin nombre)"
+    certification = data.get("certification") or {}
+    status = str(certification.get("status", "draft"))
+    cert_by = certification.get("certified_by")
+    cert_line = f"{status}"
+    if status == "certified" and cert_by:
+        cert_line += f" por {cert_by}"
+    lines = [f"Proyecto: {project} · Certificación: {cert_line}"]
+
+    concepts = [c for c in (data.get("concepts") or []) if isinstance(c, dict)]
+    if concepts:
+        shown = [
+            f"{c.get('id', '?')} ({c.get('label', '')})" for c in concepts[:12]
+        ]
+        more = f" (+{len(concepts) - 12} más)" if len(concepts) > 12 else ""
+        lines.append("Conceptos: " + ", ".join(shown) + more)
+    else:
+        lines.append("Conceptos: (ninguno)")
+
+    metrics = [m for m in (data.get("metrics") or []) if isinstance(m, dict)]
+    if metrics:
+        shown = [
+            f"{m.get('id', '?')} ({m.get('label', '')}, {m.get('unit', '')})"
+            for m in metrics[:8]
+        ]
+        more = f" (+{len(metrics) - 8} más)" if len(metrics) > 8 else ""
+        lines.append("Métricas: " + ", ".join(shown) + more)
+    else:
+        lines.append("Métricas: (ninguna)")
+    return "\n".join(lines)
+
+
+def format_ontology_summary(data: Dict[str, Any]) -> str:
+    certification = data.get("certification") or {}
+    status = certification.get("status", "draft")
+    cert_by = certification.get("certified_by")
+    cert_line = status
+    if status == "certified" and cert_by:
+        cert_line += f" por {cert_by}"
+    lines = [
+        f"🧠 Ontología: {data.get('project', '')}",
+        f"   Certificación: {cert_line}",
+        f"   Conceptos: {len(data.get('concepts') or [])} · "
+        f"Relaciones: {len(data.get('relations') or [])} · "
+        f"Mappings: {len(data.get('mappings') or [])} · "
+        f"Métricas: {len(data.get('metrics') or [])} · "
+        f"Lineage: {len(data.get('lineage') or [])}",
+    ]
+    concepts = [c for c in (data.get("concepts") or []) if isinstance(c, dict)]
+    for concept in concepts:
+        lines.append(f"   - {concept.get('id', '')} — {concept.get('label', '')}")
+    if not concepts:
+        lines.append("   - (sin conceptos)")
+    return "\n".join(lines)
+
+
 @dataclass
 class Context:
     rules: str
@@ -793,6 +1229,7 @@ class Context:
     meta: str
     meta_source: str
     high_risk: bool
+    ontology: str = ""
 
 
 class Memory:
@@ -829,7 +1266,15 @@ class Memory:
         return Context(
             rules=rules, skill=skill, instincts=instincts, meta=meta,
             meta_source=str(meta_path), high_risk=high_risk,
+            ontology=self._read_ontology(),
         )
+
+    def _read_ontology(self) -> str:
+        """Resumen compacto de ontologia.json; nunca rompe el flujo."""
+        data, error = load_ontology(self.root, self.repo)
+        if data is None:
+            return "(sin ontología)"
+        return ontology_prompt_text(data)
 
     def _read_instincts(self) -> str:
         blocks: List[str] = []
@@ -1405,6 +1850,8 @@ class Harness:
             f"REGLAS DE CÓDIGO:\n{ctx.rules or '(sin reglas)'}\n\n"
             f"SKILL ACTIVA ({self.args.skill}):\n{ctx.skill or '(sin skill)'}\n\n"
             f"INSTINTOS APRENDIDOS:\n{ctx.instincts or '(sin instintos todavía)'}\n\n"
+            f"ONTOLOGÍA DEL PROYECTO:\n"
+            f"{truncate(ctx.ontology or '(sin ontología)', ONTOLOGY_PROMPT_LIMIT)}\n\n"
             f"META ACTUAL (fuente: {ctx.meta_source}):\n{ctx.meta}"
         )
 
@@ -2856,6 +3303,110 @@ def run_status(cfg: Dict[str, Any], args: argparse.Namespace) -> int:
 # CLI
 # ---------------------------------------------------------------------------
 
+def run_ontology(cfg: Dict[str, Any], args: argparse.Namespace) -> int:
+    root = Path(cfg["obsidian_harness_dir"]).resolve()
+    action = getattr(args, "ontology_command", None)
+    if action not in {"init", "show", "validate", "certify"}:
+        print("❌ Usa: ontology {init|show|validate|certify} <proyecto>",
+              file=sys.stderr)
+        return 2
+    proyecto = (getattr(args, "proyecto", "") or "").strip()
+    if not proyecto or "/" in proyecto or "\\" in proyecto or proyecto in {".", ".."}:
+        print("❌ Proyecto inválido para la ontología.", file=sys.stderr)
+        return 2
+
+    json_path, md_path = ontology_paths(root, proyecto)
+
+    if action == "init":
+        force = bool(getattr(args, "force", False))
+        if json_path.exists() and not force:
+            data, error = load_ontology(root, proyecto)
+            if data is None:
+                print(f"❌ {error}. Usa --force para reiniciar.", file=sys.stderr)
+                return 2
+            write_text(md_path, render_ontology_markdown(data))
+            print(f"🧠 Ontología ya existente: {json_path} (sin cambios)")
+            return 0
+        data = empty_ontology(proyecto)
+        write_json_atomic(json_path, data)
+        write_text(md_path, render_ontology_markdown(data))
+        print(f"🧠 Ontología creada: {json_path}")
+        return 0
+
+    data, error = load_ontology(root, proyecto)
+    if data is None:
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "errors": [error]}, ensure_ascii=False))
+        else:
+            print(f"❌ {error}", file=sys.stderr)
+        return 2
+
+    if action == "show":
+        if getattr(args, "json", False):
+            print(json.dumps(data, ensure_ascii=False, indent=2))
+        else:
+            print(format_ontology_summary(data))
+        return 0
+
+    if action == "validate":
+        errors = validate_ontology(data)
+        if getattr(args, "json", False):
+            print(json.dumps(
+                {"project": proyecto, "ok": not errors, "errors": errors},
+                ensure_ascii=False, indent=2,
+            ))
+        elif errors:
+            print(f"❌ Ontología inválida: {json_path}")
+            for item in errors:
+                print(f"   - {item}")
+        else:
+            print(f"✅ Ontología válida: {json_path}")
+        return 0 if not errors else 2
+
+    if action == "certify":
+        errors = validate_ontology(data)
+        if errors:
+            print(f"❌ No se puede certificar: ontología inválida ({json_path})",
+                  file=sys.stderr)
+            for item in errors:
+                print(f"   - {item}", file=sys.stderr)
+            return 2
+        if not data.get("concepts"):
+            print("❌ No se puede certificar: no hay conceptos.", file=sys.stderr)
+            return 2
+        cert_by = (getattr(args, "by", "") or "").strip()
+        if not cert_by:
+            print("❌ --by requiere un nombre no vacío.", file=sys.stderr)
+            return 2
+        certification = data.get("certification") or {}
+        if certification.get("status") == "certified":
+            write_text(md_path, render_ontology_markdown(data))
+            print(f"🧠 Ontología ya certificada por "
+                  f"{certification.get('certified_by')} (sin cambios)")
+            return 0
+        stamp = now_iso()
+        data["certification"] = {
+            "status": "certified",
+            "certified_by": cert_by,
+            "certified_at": stamp,
+        }
+        data.setdefault("lineage", []).append({
+            "entity": "certification",
+            "derived_from": ["ontologia.json"],
+            "source": "human",
+            "run_id": None,
+            "note": f"Certificada por {cert_by}",
+        })
+        data["updated_at"] = stamp
+        write_json_atomic(json_path, data)
+        write_text(md_path, render_ontology_markdown(data))
+        print(f"✅ Ontología certificada por {cert_by}: {json_path}")
+        return 0
+
+    print("❌ Subcomando de ontología desconocido.", file=sys.stderr)
+    return 2
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Harness doméstico multi-agente con memoria en Obsidian",
@@ -2929,6 +3480,22 @@ def build_parser() -> argparse.ArgumentParser:
     status.add_argument("--interval", type=float, default=2.0,
                         help="Segundos entre sondeos (por defecto 2)")
 
+    ontology = sub.add_parser("ontology", help="Gestiona la ontología ligera por proyecto")
+    ontology_sub = ontology.add_subparsers(dest="ontology_command")
+    onto_init = ontology_sub.add_parser("init", help="Crea el esqueleto de ontología")
+    onto_init.add_argument("proyecto", help="Nombre del proyecto dentro del vault")
+    onto_init.add_argument("--force", action="store_true",
+                           help="Reinicia el JSON aunque ya exista")
+    onto_show = ontology_sub.add_parser("show", help="Resume la ontología del proyecto")
+    onto_show.add_argument("proyecto", help="Nombre del proyecto dentro del vault")
+    onto_show.add_argument("--json", action="store_true", help="Salida JSON completa")
+    onto_validate = ontology_sub.add_parser("validate", help="Valida la ontología")
+    onto_validate.add_argument("proyecto", help="Nombre del proyecto dentro del vault")
+    onto_validate.add_argument("--json", action="store_true", help="Salida JSON")
+    onto_certify = ontology_sub.add_parser("certify", help="Certifica la ontología")
+    onto_certify.add_argument("proyecto", help="Nombre del proyecto dentro del vault")
+    onto_certify.add_argument("--by", required=True, help="Nombre de quien certifica")
+
     return parser
 
 
@@ -2947,7 +3514,7 @@ def apply_overrides(harness: Harness, args: argparse.Namespace) -> None:
 
 def main(argv: Optional[List[str]] = None) -> None:
     argv = list(sys.argv[1:] if argv is None else argv)
-    if argv and not argv[0].startswith("-") and argv[0] not in {"run", "audit", "check", "guardrails", "evolve", "backfill", "status"}:
+    if argv and not argv[0].startswith("-") and argv[0] not in {"run", "audit", "check", "guardrails", "evolve", "backfill", "status", "ontology"}:
         argv.insert(0, "run")
     elif argv and argv[0].startswith("-") and argv[0] not in {"-h", "--help"}:
         argv.insert(0, "run")
@@ -3013,6 +3580,9 @@ def main(argv: Optional[List[str]] = None) -> None:
 
     if args.command == "status":
         raise SystemExit(run_status(cfg, args))
+
+    if args.command == "ontology":
+        raise SystemExit(run_ontology(cfg, args))
 
     parser.print_help()
 

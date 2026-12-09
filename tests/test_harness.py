@@ -593,6 +593,221 @@ class InstinctTests(unittest.TestCase):
             self.assertEqual(context.meta, "meta local")
 
 
+class OntologyTests(unittest.TestCase):
+    """Capa ligera de ontología: init/show/validate/certify e inyección."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.vault = Path(self.tmp.name) / "vault"
+        self.cfg = {
+            "obsidian_harness_dir": str(self.vault),
+            "base_projects": str(Path(self.tmp.name) / "projects"),
+        }
+
+    def _args(self, action, **overrides):
+        import argparse
+
+        values = {"ontology_command": action, "proyecto": "demo", "json": False}
+        values.update(overrides)
+        return argparse.Namespace(**values)
+
+    def _run(self, action, **overrides):
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
+            code = harness.run_ontology(self.cfg, self._args(action, **overrides))
+        return code, out.getvalue()
+
+    def _sample(self):
+        return {
+            "version": 1,
+            "project": "demo",
+            "updated_at": "2026-12-09T10:00:00+00:00",
+            "concepts": [
+                {
+                    "id": "pedido", "label": "Pedido", "aliases": ["order"],
+                    "description": "Solicitud de compra.", "tags": ["dominio"],
+                },
+                {
+                    "id": "linea-pedido", "label": "Línea de pedido",
+                    "aliases": [], "description": "", "tags": [],
+                },
+            ],
+            "relations": [
+                {"from": "linea-pedido", "type": "part_of", "to": "pedido",
+                 "note": ""},
+            ],
+            "mappings": [
+                {"source": "pedido", "target": "src/pedido.py", "kind": "code",
+                 "confidence": 0.9, "note": ""},
+            ],
+            "metrics": [
+                {"id": "pedidos-dia", "label": "Pedidos por día",
+                 "unit": "pedidos", "direction": "up", "target": 100,
+                 "source": "contador interno"},
+            ],
+            "lineage": [
+                {"entity": "pedido", "derived_from": ["entrevista"],
+                 "source": "human", "run_id": None, "note": ""},
+            ],
+            "certification": {
+                "status": "draft", "certified_by": None, "certified_at": None,
+            },
+        }
+
+    def _write(self, data):
+        json_path, md_path = harness.ontology_paths(self.vault, "demo")
+        harness.write_json_atomic(json_path, data)
+        return json_path, md_path
+
+    def _read(self):
+        json_path, _ = harness.ontology_paths(self.vault, "demo")
+        return json.loads(json_path.read_text(encoding="utf-8"))
+
+    def test_init_creates_valid_skeleton_and_markdown(self):
+        code, _ = self._run("init")
+        self.assertEqual(code, 0)
+        json_path, md_path = harness.ontology_paths(self.vault, "demo")
+        self.assertTrue(json_path.exists())
+        self.assertTrue(md_path.exists())
+        data = self._read()
+        self.assertEqual(data["project"], "demo")
+        self.assertEqual(data["concepts"], [])
+        self.assertEqual(data["certification"]["status"], "draft")
+        self.assertEqual(harness.validate_ontology(data), [])
+        self.assertIn("Ontología — demo", md_path.read_text(encoding="utf-8"))
+
+    def test_init_is_idempotent_and_force_resets(self):
+        self._run("init")
+        json_path, _ = harness.ontology_paths(self.vault, "demo")
+        self._write(self._sample())
+        before = json_path.read_text(encoding="utf-8")
+        code, _ = self._run("init")
+        self.assertEqual(code, 0)
+        self.assertEqual(before, json_path.read_text(encoding="utf-8"))
+        code, _ = self._run("init", force=True)
+        self.assertEqual(code, 0)
+        self.assertEqual(self._read()["concepts"], [])
+
+    def test_validate_accepts_valid_schema(self):
+        self._write(self._sample())
+        code, out = self._run("validate")
+        self.assertEqual(code, 0)
+        self.assertIn("válida", out)
+
+    def test_validate_reports_concrete_errors(self):
+        cases = [
+            ("duplicado", lambda d: d["concepts"].append(dict(d["concepts"][0]))),
+            ("inexistente",
+             lambda d: d["relations"][0].update(to="fantasma")),
+            ("direction",
+             lambda d: d["metrics"][0].update(direction="sideways")),
+            ("confidence",
+             lambda d: d["mappings"][0].update(confidence=1.5)),
+            ("updated_at",
+             lambda d: d.update(updated_at="ayer")),
+        ]
+        for needle, mutate in cases:
+            with self.subTest(needle=needle):
+                data = json.loads(json.dumps(self._sample()))
+                mutate(data)
+                errors = harness.validate_ontology(data)
+                self.assertTrue(any(needle in error for error in errors), errors)
+
+    def test_validate_json_flag_and_missing_file(self):
+        self._write(self._sample())
+        code, out = self._run("validate", json=True)
+        self.assertEqual(code, 0)
+        payload = json.loads(out)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["errors"], [])
+        code, _ = self._run("validate", proyecto="otro", json=True)
+        self.assertEqual(code, 2)
+
+    def test_certify_blocked_when_invalid_or_empty(self):
+        data = self._sample()
+        data["concepts"].append(dict(data["concepts"][0]))
+        self._write(data)
+        code, _ = self._run("certify", by="Ada")
+        self.assertEqual(code, 2)
+        self.assertEqual(self._read()["certification"]["status"], "draft")
+
+        self._write(harness.empty_ontology("demo"))
+        code, _ = self._run("certify", by="Ada")
+        self.assertEqual(code, 2)
+        self.assertEqual(self._read()["certification"]["status"], "draft")
+
+    def test_certify_updates_json_and_markdown_idempotently(self):
+        self._write(self._sample())
+        code, _ = self._run("certify", by="Ada")
+        self.assertEqual(code, 0)
+        data = self._read()
+        self.assertEqual(data["certification"]["status"], "certified")
+        self.assertEqual(data["certification"]["certified_by"], "Ada")
+        self.assertIsNotNone(harness._parse_iso(
+            data["certification"]["certified_at"]))
+        self.assertEqual(data["lineage"][-1]["entity"], "certification")
+        self.assertEqual(data["lineage"][-1]["source"], "human")
+        _, md_path = harness.ontology_paths(self.vault, "demo")
+        self.assertIn("certified por Ada",
+                      md_path.read_text(encoding="utf-8"))
+        lineage_len = len(data["lineage"])
+        certified_at = data["certification"]["certified_at"]
+        code, _ = self._run("certify", by="Ada")
+        self.assertEqual(code, 0)
+        again = self._read()
+        self.assertEqual(len(again["lineage"]), lineage_len)
+        self.assertEqual(again["certification"]["certified_at"], certified_at)
+
+    def test_show_text_and_json(self):
+        self._write(self._sample())
+        code, out = self._run("show")
+        self.assertEqual(code, 0)
+        self.assertIn("demo", out)
+        self.assertIn("pedido", out)
+        code, out = self._run("show", json=True)
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["concepts"][0]["id"], "pedido")
+
+    def test_context_injects_ontology(self):
+        self._write(self._sample())
+        context = harness.Memory(self.vault, "demo", {}).read_context("feature-nueva")
+        self.assertIn("pedido", context.ontology)
+        self.assertIn("draft", context.ontology)
+
+    def test_context_without_or_corrupt_ontology_is_safe(self):
+        context = harness.Memory(self.vault, "demo", {}).read_context("feature-nueva")
+        self.assertEqual(context.ontology, "(sin ontología)")
+        json_path, _ = harness.ontology_paths(self.vault, "demo")
+        harness.write_text(json_path, "{no es json")
+        context = harness.Memory(self.vault, "demo", {}).read_context("feature-nueva")
+        self.assertEqual(context.ontology, "(sin ontología)")
+
+    def test_context_block_has_ontology_section(self):
+        import argparse
+
+        cfg = {
+            "base_projects": str(Path(self.tmp.name) / "projects"),
+            "obsidian_harness_dir": str(self.vault),
+            "default_preset": "eco",
+            "presets": {"eco": {"builder": {"cli": "python3"}}},
+            "model_profiles": {},
+            "repos": {},
+        }
+        args = argparse.Namespace(
+            repo="demo", preset="eco", mode="quick", skill="feature-nueva",
+            verify_cmd=[], json=False, repo_path=None, repo_name=None,
+        )
+        runner = harness.Harness(cfg, args)
+        runner.context = harness.Context(
+            rules="", skill="", instincts="", meta="", meta_source="test",
+            high_risk=False, ontology="Proyecto: demo · Certificación: draft",
+        )
+        block = runner._context_block()
+        self.assertIn("ONTOLOGÍA DEL PROYECTO", block)
+        self.assertIn("Proyecto: demo", block)
+
+
 class AuditTests(unittest.TestCase):
     def test_audit_reports_checks(self):
         with tempfile.TemporaryDirectory() as tmp:
