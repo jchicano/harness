@@ -1161,9 +1161,13 @@ class LiveStatusTests(unittest.TestCase):
 class IntegrationTests(unittest.TestCase):
     """Flujo completo con un CLI falso: sin red ni modelos reales."""
 
+    # Se compone en tiempo de ejecución para no dejar un secreto con forma
+    # real en el diff (el propio escáner del harness lo marcaría).
+    FAKE_OPENAI_KEY = "sk-" + "abcdefghijklmnopqrstuvwxyz"
+
     def _setup(self, review_verdict: str = "APPROVED", max_review_rounds: int = 0,
                failing_first: bool = False, max_verify_retries: int = 0,
-               post_verify_verdict: str = "APPROVED"):
+               post_verify_verdict: str = "APPROVED", blocked_phase: str = ""):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
@@ -1210,6 +1214,14 @@ class IntegrationTests(unittest.TestCase):
         build_body = bad_body if failing_first else good_body
         fix_body = good_body if failing_first else ""
         fix_emit = "    emit('Corregido.')\n" if not failing_first else ""
+        blocked_exit = ""
+        if blocked_phase:
+            blocked_exit = (
+                f"if {blocked_phase!r} in prompt:\n"
+                f"    print('HARNESS_BLOCKED: falta credencial {self.FAKE_OPENAI_KEY}', "
+                "flush=True)\n"
+                "    sys.exit(7)\n"
+            )
 
         script = root / "fake_agent.py"
         script.write_text(
@@ -1218,6 +1230,7 @@ class IntegrationTests(unittest.TestCase):
             "prompt = sys.stdin.read()\n"
             "def emit(text):\n"
             "    print(json.dumps({'type': 'text', 'part': {'text': text}}), flush=True)\n"
+            f"{blocked_exit}"
             "if 'FASE 1' in prompt:\n"
             "    emit('Plan: crear calc.py y tests.')\n"
             "elif 'FASE 2' in prompt:\n"
@@ -1399,6 +1412,138 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(runner.trace["outcome"], "failed_post_verify_review")
         self.assertFalse(runner.trace["post_verify_review"]["approved"])
         self.assertTrue(runner.trace["verification"]["ok"])
+
+    def test_harness_blocked_aborts_with_clear_error(self):
+        cfg, repo, obsidian, root = self._setup(blocked_phase="FASE 2")
+
+        runner, exc = self._run_flow(cfg, root)
+
+        self.assertEqual(exc.code, 4)
+        self.assertEqual(runner.trace["outcome"], "failed_blocked")
+        self.assertEqual(runner.trace["steps"][-1]["phase"], "build")
+        self.assertEqual(runner.trace["blocked"]["phase"], "build")
+        self.assertEqual(runner.trace["blocked"]["role"], "builder")
+        self.assertIn("credencial", runner.trace["blocked"]["reason"])
+        self.assertIn("[REDACTED:openai_key]", runner.trace["blocked"]["reason"])
+        self.assertNotIn(self.FAKE_OPENAI_KEY, runner.trace["blocked"]["reason"])
+        self.assertFalse((repo / "calc.py").exists())
+
+
+class PhaseBudgetAndPromptTests(unittest.TestCase):
+    def _runner(self):
+        import argparse
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        cfg = {
+            "base_projects": str(root / "projects"),
+            "obsidian_harness_dir": str(root / "vault"),
+            "default_preset": "eco",
+            "default_mode": "standard",
+            "command_timeout": 99,
+            "max_review_rounds": 2,
+            "max_verify_retries": 3,
+            "terminal_title": False,
+            "presets": {
+                "base": {
+                    "builder": {"cli": "opencode", "timeout": 120},
+                    "planner": {"cli": "opencode", "timeout": 300},
+                    "reviewer": {"cli": "opencode", "timeout": 420},
+                },
+                "eco": {"extends": "base"},
+            },
+            "model_profiles": {},
+            "repos": {},
+        }
+        args = argparse.Namespace(
+            repo="demo", preset="eco", mode="standard", skill="feature-nueva",
+            verify_cmd=[], json=False, repo_path=None, repo_name=None,
+        )
+        runner = harness.Harness(cfg, args)
+        runner.context = harness.Context(
+            rules="reglas", skill="skill", instincts="",
+            meta="meta", meta_source="test", high_risk=False,
+        )
+        return runner
+
+    def test_phase_budget_reports_timeout_attempt_and_limits(self):
+        runner = self._runner()
+
+        budget = runner._phase_budget("builder", "fix_2", 2, 4)
+
+        self.assertIn("PRESUPUESTO DE FASE", budget)
+        self.assertIn("Timeout del rol: 120s", budget)
+        self.assertIn("Intento: 2/4", budget)
+        self.assertIn("rondas de revisión: 2", budget)
+        self.assertIn("reintentos de verificación: 3", budget)
+
+    def test_budget_is_injected_into_every_agent_prompt(self):
+        runner = self._runner()
+        plan = "plan"
+        diff = harness.DiffSnapshot(text="diff", hash="h", files=["a.py"])
+        verdict = harness.Verdict(False, "cambios", [], "", True)
+
+        prompts = [
+            runner.plan_prompt(),
+            runner.build_prompt(plan),
+            runner.review_prompt(plan, diff, attempt=2, limit=3),
+            runner.refine_prompt(verdict, attempt=1, limit=2),
+            runner.fix_prompt("fallo", [], attempt=2, limit=4),
+        ]
+
+        for prompt in prompts:
+            self.assertIn("PRESUPUESTO DE FASE", prompt)
+            self.assertIn("Timeout del rol:", prompt)
+            self.assertIn("Intento:", prompt)
+
+    def test_plan_prompt_is_goal_oriented_without_rigid_checklist(self):
+        runner = self._runner().plan_prompt().lower()
+
+        for expected in ("objetivo", "enfoque", "riesgos", "criterios verificables"):
+            self.assertIn(expected, runner)
+        self.assertNotIn("1) archivos a tocar", runner)
+        self.assertNotIn("2) enfoque técnico", runner)
+
+    def test_build_and_refine_do_not_repeat_local_verification(self):
+        runner = self._runner()
+        verdict = harness.Verdict(False, "cambios", [], "", True)
+
+        build = runner.build_prompt("plan").lower()
+        refine = runner.refine_prompt(verdict).lower()
+
+        self.assertIn("verificación determinista", build)
+        self.assertIn("harness", build)
+        self.assertNotIn("ejecuta la verificación local", build)
+        self.assertIn("verificación determinista", refine)
+        self.assertNotIn("vuelve a ejecutar la verificación local", refine)
+
+
+class HarnessBlockedParserTests(unittest.TestCase):
+    def test_extracts_reason_from_line_start(self):
+        text = "No puedo continuar.\nHARNESS_BLOCKED:   sin acceso a la red   \n"
+
+        self.assertEqual(
+            harness.extract_harness_blocked(text),
+            "sin acceso a la red",
+        )
+
+    def test_empty_reason_still_blocks(self):
+        reason = harness.extract_harness_blocked("HARNESS_BLOCKED:\n")
+
+        self.assertTrue(reason)
+        self.assertIn("no especificado", reason)
+
+    def test_marker_inside_prose_or_inline_code_is_ignored(self):
+        self.assertIsNone(
+            harness.extract_harness_blocked("Ejemplo: HARNESS_BLOCKED: falta red")
+        )
+        self.assertIsNone(
+            harness.extract_harness_blocked("Uso `HARNESS_BLOCKED: falta red` en el prompt")
+        )
+
+    def test_plain_text_without_marker_is_none(self):
+        self.assertIsNone(harness.extract_harness_blocked("todo correcto"))
 
 
 class WorktreeTests(unittest.TestCase):

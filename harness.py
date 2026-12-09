@@ -64,6 +64,12 @@ PLACEHOLDER_HINTS = (
     "<", ">", "${", "{{",
 )
 
+# Convención para que un agente reporte un bloqueo de entorno, credenciales o
+# herramientas. Debe aparecer al inicio de una línea para evitar falsos
+# positivos cuando el marcador se cita dentro de prosa o código.
+HARNESS_BLOCKED_RE = re.compile(r"^HARNESS_BLOCKED:[ \t]*(.*)$", re.MULTILINE)
+HARNESS_BLOCKED_EMPTY = "motivo no especificado"
+
 
 # ---------------------------------------------------------------------------
 # Utilidades básicas
@@ -138,6 +144,16 @@ def redact_obj(value: Any) -> Any:
     if isinstance(value, dict):
         return {k: redact_obj(v) for k, v in value.items()}
     return value
+
+
+def extract_harness_blocked(text: str) -> Optional[str]:
+    """Devuelve el motivo de un marcador HARNESS_BLOCKED al inicio de línea."""
+    if not isinstance(text, str):
+        return None
+    match = HARNESS_BLOCKED_RE.search(text)
+    if not match:
+        return None
+    return match.group(1).strip() or HARNESS_BLOCKED_EMPTY
 
 
 def ask_human_approval(reason: str, assume_yes: bool = False) -> bool:
@@ -575,6 +591,7 @@ class AgentResult:
     session_id: str = ""
     raw: str = ""
     command: List[str] = field(default_factory=list)
+    blocked: str = ""
 
 
 def available_opencode_agents(repo: Path) -> List[str]:
@@ -1328,6 +1345,12 @@ class Harness:
         if require_text and res.ok and not res.text.strip():
             res.ok = False
             res.error = "El agente no devolvió texto útil."
+        blocked = extract_harness_blocked(res.text) or extract_harness_blocked(res.error)
+        if blocked:
+            reason = truncate(redact(blocked), 2000)
+            res.ok = False
+            res.blocked = reason
+            res.error = f"Bloqueo reportado por el agente: {reason}"
 
         self.trace["steps"].append({
             "phase": phase,
@@ -1345,6 +1368,17 @@ class Harness:
             "diff_hash_before": before,
             "diff_hash_after": after,
         })
+        if blocked:
+            self.trace["blocked"] = {
+                "reason": res.blocked,
+                "phase": phase,
+                "role": role,
+            }
+            self.fail(
+                "failed_blocked",
+                f"El agente {role} reportó un bloqueo de entorno en {phase}: {res.blocked}",
+                code=4,
+            )
         return res
 
     # -- prompts -----------------------------------------------------------
@@ -1357,7 +1391,10 @@ class Harness:
             "- No hagas git push, git reset --hard ni commits.\n"
             "- No leas ni escribas .env, claves privadas ni credenciales.\n"
             "- Trabaja únicamente dentro del repositorio indicado.\n"
-            "- No desactives tests ni añadas skip/only para forzar un verde."
+            "- No desactives tests ni añadas skip/only para forzar un verde.\n"
+            "- Si el entorno, las credenciales o las herramientas te bloquean, "
+            "responde con una línea \"HARNESS_BLOCKED: <motivo>\" y detente; "
+            "no continúes como si hubieras terminado."
         )
 
     def _context_block(self) -> str:
@@ -1376,14 +1413,33 @@ class Harness:
         hint = self.profiles.get(spec.get("model_profile", ""), "")
         return f"\n\nINSTRUCCIÓN DE PERFIL:\n{hint}" if hint else ""
 
+    def _phase_budget(self, role: str, phase: str, attempt: int = 1,
+                      limit: int = 1) -> str:
+        spec = self.agents.get(role, {})
+        timeout = int(spec.get("timeout", self.cfg.get("command_timeout", 300)))
+        review_limit = int(self.cfg.get("max_review_rounds", 1))
+        verify_limit = int(self.cfg.get("max_verify_retries", 2))
+        attempt = max(1, int(attempt))
+        limit = max(1, int(limit))
+        return (
+            "PRESUPUESTO DE FASE:\n"
+            f"- Rol: {role} · fase: {phase}\n"
+            f"- Timeout del rol: {timeout}s\n"
+            f"- Intento: {attempt}/{limit}\n"
+            f"- Límite de rondas de revisión: {review_limit}\n"
+            f"- Límite de reintentos de verificación: {verify_limit}\n"
+            "- Decide cómo repartir el tiempo y no repitas trabajo ya verificado."
+        )
+
     def plan_prompt(self) -> str:
         return (
             f"{self._context_block()}\n\n"
             "FASE 1 — PLANIFICACIÓN (SOLO LECTURA). No modifiques archivos.\n"
-            "Devuelve un plan concreto y breve con:\n"
-            "1) archivos a tocar; 2) enfoque técnico; 3) casos borde; "
-            "4) cómo verificar; 5) riesgos.\n"
-            "No inventes requisitos fuera de la meta. Máximo 15 líneas."
+            "Expón el objetivo, el enfoque técnico, los riesgos y los criterios "
+            "verificables de éxito. Decide tú los pasos concretos y su orden; no "
+            "sigas una plantilla rígida. No inventes requisitos fuera de la meta. "
+            "Máximo 15 líneas.\n\n"
+            f"{self._phase_budget('planner', 'plan')}"
             f"{self._profile_block('planner')}"
         )
 
@@ -1394,11 +1450,17 @@ class Harness:
             "FASE 2 — IMPLEMENTACIÓN.\n"
             "Implementa la meta de forma limpia, modular y acotada al plan. "
             "Añade o actualiza tests para el camino feliz y los errores esperados. "
-            "Ejecuta la verificación local que puedas. No hagas commits ni push."
+            "El harness ejecutará la verificación determinista y te devolverá "
+            "fallos concretos; comprueba una sola vez lo imprescindible y no "
+            "repitas la suite completa. No hagas commits ni push.\n\n"
+            f"{self._phase_budget('builder', 'build')}"
             f"{self._profile_block('builder')}"
         )
 
-    def review_prompt(self, plan: str, diff: DiffSnapshot) -> str:
+    def review_prompt(self, plan: str, diff: DiffSnapshot,
+                      attempt: int = 1, limit: Optional[int] = None) -> str:
+        if limit is None:
+            limit = int(self.cfg.get("max_review_rounds", 1)) + 1
         return (
             f"{self._context_block()}\n\n"
             f"PLAN PROPUESTO:\n{plan or '(modo quick: sin plan)'}\n\n"
@@ -1410,11 +1472,16 @@ class Harness:
             "Devuelve SOLO un objeto JSON con este esquema:\n"
             '{"verdict":"APPROVED"|"CHANGES_REQUESTED","summary":"...",'
             '"findings":[{"severity":"high|medium|low","file":"...","issue":"...","fix":"..."}]}\n'
-            "Si hay dudas, usa CHANGES_REQUESTED."
+            "Si hay dudas, usa CHANGES_REQUESTED.\n\n"
+            f"{self._phase_budget('reviewer', f'review_{attempt}', attempt, limit)}"
             f"{self._profile_block('reviewer')}"
         )
 
-    def post_verify_review_prompt(self, plan: str, diff: DiffSnapshot) -> str:
+    def post_verify_review_prompt(self, plan: str, diff: DiffSnapshot,
+                                  attempt: int = 1,
+                                  limit: Optional[int] = None) -> str:
+        if limit is None:
+            limit = int(self.cfg.get("max_review_rounds", 1)) + 1
         return (
             f"{self._context_block()}\n\n"
             f"PLAN APROBADO:\n{plan or '(modo quick: sin plan)'}\n\n"
@@ -1428,22 +1495,32 @@ class Harness:
             "Devuelve SOLO un objeto JSON con este esquema:\n"
             '{"verdict":"APPROVED"|"CHANGES_REQUESTED","summary":"...",'
             '"findings":[{"severity":"high|medium|low","file":"...","issue":"...","fix":"..."}]}\n'
-            "Si hay dudas, usa CHANGES_REQUESTED."
+            "Si hay dudas, usa CHANGES_REQUESTED.\n\n"
+            f"{self._phase_budget('reviewer', 'post_verify_review', attempt, limit)}"
             f"{self._profile_block('reviewer')}"
         )
 
-    def refine_prompt(self, verdict: Verdict) -> str:
+    def refine_prompt(self, verdict: Verdict, attempt: int = 1,
+                      limit: Optional[int] = None) -> str:
+        if limit is None:
+            limit = int(self.cfg.get("max_review_rounds", 1))
         findings = json.dumps(verdict.findings, ensure_ascii=False, indent=2)
         return (
             f"{self._context_block()}\n\n"
             "FASE 3b — CORRECCIÓN DE HALLAZGOS.\n"
             "Corrige únicamente estos hallazgos del revisor, sin ampliar el alcance:\n"
             f"{findings or verdict.summary}\n\n"
-            "Vuelve a ejecutar la verificación local que puedas. No hagas commits ni push."
+            "El harness ejecutará la verificación determinista y te devolverá "
+            "fallos concretos; comprueba una sola vez lo imprescindible y no "
+            "repitas la suite completa. No hagas commits ni push.\n\n"
+            f"{self._phase_budget('builder', f'refine_{attempt}', attempt, limit)}"
             f"{self._profile_block('builder')}"
         )
 
-    def fix_prompt(self, logs: str, findings: List[Dict[str, Any]]) -> str:
+    def fix_prompt(self, logs: str, findings: List[Dict[str, Any]],
+                   attempt: int = 1, limit: Optional[int] = None) -> str:
+        if limit is None:
+            limit = int(self.cfg.get("max_verify_retries", 2)) + 1
         return (
             f"{self._context_block()}\n\n"
             "FASE 4b — CORRECCIÓN DE VERIFICACIÓN.\n"
@@ -1451,7 +1528,8 @@ class Harness:
             "tests ni romper reglas.\n\n"
             f"HALLAZGOS DE SEGURIDAD/CALIDAD:\n"
             f"{json.dumps(findings, ensure_ascii=False, indent=2) if findings else '(ninguno)'}\n\n"
-            f"SALIDA DE VERIFICACIÓN:\n{truncate(logs, 6000)}"
+            f"SALIDA DE VERIFICACIÓN:\n{truncate(logs, 6000)}\n\n"
+            f"{self._phase_budget('builder', f'fix_{attempt}', attempt, limit)}"
             f"{self._profile_block('builder')}"
         )
 
@@ -1464,7 +1542,11 @@ class Harness:
             diff = self.current_diff()
             if not diff.text.strip():
                 self.fail("failed_review", "El diff está vacío: no hay nada que revisar.", code=2)
-            res = self.call("reviewer", self.review_prompt(plan, diff), f"review_{index + 1}")
+            res = self.call(
+                "reviewer",
+                self.review_prompt(plan, diff, attempt=index + 1, limit=rounds + 1),
+                f"review_{index + 1}",
+            )
             if not res.ok:
                 self.fail("failed_review", f"El revisor falló: {res.error}", code=2)
             verdict = parse_verdict(res.text)
@@ -1479,7 +1561,11 @@ class Harness:
                 return verdict
             self.log(f"🔁 El revisor pidió cambios (ronda {index + 1}).")
             if index < rounds:
-                fix = self.call("builder", self.refine_prompt(verdict), f"refine_{index + 1}")
+                fix = self.call(
+                    "builder",
+                    self.refine_prompt(verdict, attempt=index + 1, limit=rounds),
+                    f"refine_{index + 1}",
+                )
                 if not fix.ok:
                     self.fail("failed_refine", f"La corrección falló: {fix.error}", code=2)
         return verdict
@@ -1527,7 +1613,13 @@ class Harness:
 
             if attempt < retries:
                 before_hash = diff.hash
-                fix = self.call("builder", self.fix_prompt(logs, findings), f"fix_{attempt + 1}")
+                fix = self.call(
+                    "builder",
+                    self.fix_prompt(
+                        logs, findings, attempt=attempt + 1, limit=retries + 1,
+                    ),
+                    f"fix_{attempt + 1}",
+                )
                 after_hash = self.current_diff().hash
                 changed = after_hash != before_hash
                 fix_changed = fix_changed or changed
