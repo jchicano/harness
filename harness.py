@@ -266,13 +266,58 @@ def detect_environment() -> Dict[str, Any]:
     return env
 
 
+GATE_CATEGORIES = {
+    "format", "lint", "typecheck", "test", "build", "arch", "mutation",
+    "runtime", "other",
+}
+
+
+def _command_list(item: Any) -> List[str]:
+    if isinstance(item, str):
+        return shlex.split(item)
+    if isinstance(item, list):
+        return [str(part) for part in item]
+    return []
+
+
+def repo_gate_specs(cfg: Dict[str, Any], repo: str) -> List[Dict[str, Any]]:
+    """Normaliza los gates deterministas declarados para un repositorio."""
+    raw = (cfg.get("repos", {}).get(repo, {}) or {}).get("gates", [])
+    specs: List[Dict[str, Any]] = []
+    if not isinstance(raw, list):
+        return specs
+    for index, item in enumerate(raw):
+        if not isinstance(item, dict):
+            continue
+        command = _command_list(item.get("command"))
+        if not command:
+            continue
+        specs.append({
+            "id": str(item.get("id") or f"gate-{index + 1}"),
+            "category": str(item.get("category") or "other").strip().lower(),
+            "command": command,
+            "description": str(item.get("description") or ""),
+        })
+    return specs
+
+
 def verify_commands_for(cfg: Dict[str, Any], repo: str, overrides: Optional[List[str]] = None) -> List[List[str]]:
     commands: List[List[str]] = []
+    seen: set = set()
     repo_cfg = cfg.get("repos", {}).get(repo, {})
+
+    def add(command: List[str]) -> None:
+        key = tuple(command)
+        if command and key not in seen:
+            seen.add(key)
+            commands.append(command)
+
     for item in repo_cfg.get("verify_commands", []):
-        commands.append(shlex.split(item) if isinstance(item, str) else list(item))
+        add(_command_list(item))
+    for gate in repo_gate_specs(cfg, repo):
+        add(gate["command"])
     for item in overrides or []:
-        commands.append(shlex.split(item))
+        add(_command_list(item))
     return commands
 
 
@@ -1684,13 +1729,15 @@ def run_verification(repo: Path, commands: List[List[str]], timeout: int,
     all_ok = True
 
     if check_whitespace and is_git_repo(repo):
-        ok, output = git_diff_check(repo)
-        results.append({
-            "command": ["git", "diff", "--check"], "ok": ok,
-            "output": truncate(output, 4000), "duration_s": 0.0,
-        })
-        if not ok:
-            all_ok = False
+        normalized = [list(command) for command in commands]
+        if ["git", "diff", "--check"] not in normalized:
+            ok, output = git_diff_check(repo)
+            results.append({
+                "command": ["git", "diff", "--check"], "ok": ok,
+                "output": truncate(output, 4000), "duration_s": 0.0,
+            })
+            if not ok:
+                all_ok = False
 
     for command in commands:
         res = run_process(command, repo, timeout=timeout)
@@ -1804,8 +1851,8 @@ class Harness:
         if not self.verify_commands:
             raise SystemExit(
                 f"❌ No hay comandos de verificación para '{self.repo_name}'. "
-                f"Añádelos en config.json (repos.{self.repo_name}.verify_commands) "
-                "o pasa --verify-cmd."
+                f"Añade repos.{self.repo_name}.verify_commands o "
+                f"repos.{self.repo_name}.gates en config.json, o pasa --verify-cmd."
             )
 
         needed_roles = ["builder"]
@@ -2099,6 +2146,9 @@ class Harness:
             "- No leas ni escribas .env, claves privadas ni credenciales.\n"
             "- Trabaja únicamente dentro del repositorio indicado.\n"
             "- No desactives tests ni añadas skip/only para forzar un verde.\n"
+            "- Prefiere gates deterministas (tipos, lint, tests, build, "
+            "contratos) a reglas en prosa: si algo se puede comprobar con una "
+            "herramienta, conviértelo en gate.\n"
             "- Si el entorno, las credenciales o las herramientas te bloquean, "
             "responde con una línea \"HARNESS_BLOCKED: <motivo>\" y detente; "
             "no continúes como si hubieras terminado."
@@ -2147,7 +2197,8 @@ class Harness:
             "Expón el objetivo, el enfoque técnico, los riesgos y los criterios "
             "verificables de éxito. Decide tú los pasos concretos y su orden; no "
             "sigas una plantilla rígida. No inventes requisitos fuera de la meta. "
-            "Máximo 15 líneas.\n\n"
+            "Identifica qué gates deterministas (tipos, lint, tests, contratos) "
+            "demuestran cada criterio y añádelos si faltan. Máximo 15 líneas.\n\n"
             f"{self._phase_budget('planner', 'plan')}"
             f"{self._profile_block('planner')}"
         )
@@ -2159,9 +2210,10 @@ class Harness:
             "FASE 2 — IMPLEMENTACIÓN.\n"
             "Implementa la meta de forma limpia, modular y acotada al plan. "
             "Añade o actualiza tests para el camino feliz y los errores esperados. "
-            "El harness ejecutará la verificación determinista y te devolverá "
-            "fallos concretos; comprueba una sola vez lo imprescindible y no "
-            "repitas la suite completa. No hagas commits ni push.\n\n"
+            "Convierte cada requisito decidible en test o gate; no lo dejes solo "
+            "en prosa. El harness ejecutará la verificación determinista y te "
+            "devolverá fallos concretos; comprueba una sola vez lo imprescindible "
+            "y no repitas la suite completa. No hagas commits ni push.\n\n"
             f"{self._phase_budget('builder', 'build')}"
             f"{self._profile_block('builder')}"
         )
@@ -2177,7 +2229,9 @@ class Harness:
             f"CAMBIO EXACTO A REVISAR:\n{diff.text or '(diff vacío)'}\n\n"
             "FASE 3 — REVISIÓN CRUZADA (SOLO LECTURA).\n"
             "Revisa el diff exacto contra la meta. Busca bugs reales, casos borde, "
-            "seguridad, tests ausentes o debilitados y código sucio.\n"
+            "seguridad, tests ausentes o debilitados y código sucio. Si un "
+            "criterio decidible no está cubierto por un test o gate, es un "
+            "hallazgo.\n"
             "Devuelve SOLO un objeto JSON con este esquema:\n"
             '{"verdict":"APPROVED"|"CHANGES_REQUESTED","summary":"...",'
             '"findings":[{"severity":"high|medium|low","file":"...","issue":"...","fix":"..."}]}\n'
@@ -2200,7 +2254,9 @@ class Harness:
             "FASE 3c — REVISIÓN FINAL POST-CORRECCIÓN (SOLO LECTURA).\n"
             "Revisa el diff final contra la meta después de las correcciones "
             "aplicadas durante la verificación. Busca bugs reales, casos borde, "
-            "seguridad, tests ausentes o debilitados y código sucio.\n"
+            "seguridad, tests ausentes o debilitados y código sucio. Si un "
+            "criterio decidible no está cubierto por un test o gate, es un "
+            "hallazgo.\n"
             "Devuelve SOLO un objeto JSON con este esquema:\n"
             '{"verdict":"APPROVED"|"CHANGES_REQUESTED","summary":"...",'
             '"findings":[{"severity":"high|medium|low","file":"...","issue":"...","fix":"..."}]}\n'
@@ -3132,6 +3188,25 @@ def run_audit(cfg: Dict[str, Any], repo_name: Optional[str] = None,
         add("Calidad", "eval/aceptación", bool(repo_cfg.get("eval_commands")),
             "eval_commands" if repo_cfg.get("eval_commands") else "no configurado", "warn",
             "Añade eval_commands o criterios de aceptación verificables.")
+        gate_specs = repo_gate_specs(cfg, target_repo)
+        gate_categories = {gate["category"] for gate in gate_specs}
+        invalid_gates = sorted(
+            gate["category"] for gate in gate_specs
+            if gate["category"] not in GATE_CATEGORIES
+        )
+        add("Calidad", "gates deterministas", bool(gate_specs),
+            ", ".join(sorted(gate_categories)) if gate_categories else "no configurados",
+            "warn", f"Declara repos.{target_repo}.gates con categorías y comandos.")
+        add("Calidad", "categorías de gates válidas", not invalid_gates,
+            ", ".join(invalid_gates) if invalid_gates else "ok", "warn",
+            f"Usa categorías de {sorted(GATE_CATEGORIES)}.")
+        add("Calidad", "gate de tests", "test" in gate_categories,
+            "presente" if "test" in gate_categories else "ausente", "warn",
+            "Añade un gate category=test; es el que más errores atrapa.")
+        add("Calidad", "gate de tipos o lint",
+            bool(gate_categories & {"typecheck", "lint"}),
+            ", ".join(sorted(gate_categories & {"typecheck", "lint"})) or "ausente",
+            "warn", "Añade typecheck o lint para que el repositorio se gobierne solo.")
 
     add("Seguridad", "patrones bloqueados", bool(cfg.get("blocked_patterns")),
         f"{len(cfg.get('blocked_patterns', []))} patrón(es)", "fail",
@@ -3565,6 +3640,95 @@ def run_status(cfg: Dict[str, Any], args: argparse.Namespace) -> int:
 # CLI
 # ---------------------------------------------------------------------------
 
+def run_gates(cfg: Dict[str, Any], args: argparse.Namespace) -> int:
+    """Inspecciona o ejecuta los gates deterministas de un repositorio."""
+    repo = (getattr(args, "repo", "") or "").strip()
+    if not repo:
+        print("❌ Usa: gates <repo> [--run] [--json]", file=sys.stderr)
+        return 2
+    explicit = getattr(args, "repo_path", None)
+    try:
+        repo_path = (Path(explicit).expanduser().resolve() if explicit
+                     else resolve_repo_path(Path(cfg["base_projects"]), repo))
+    except SystemExit as exc:
+        print(f"❌ {exc}", file=sys.stderr)
+        return 2
+
+    specs = repo_gate_specs(cfg, repo)
+    categories = sorted({spec["category"] for spec in specs})
+    invalid = sorted(
+        {spec["category"] for spec in specs if spec["category"] not in GATE_CATEGORIES}
+    )
+    coverage = {
+        category: any(spec["category"] == category for spec in specs)
+        for category in ("test", "typecheck", "lint", "build", "mutation")
+    }
+    warnings: List[str] = []
+    if not specs:
+        warnings.append("no hay gates configurados")
+    if invalid:
+        warnings.append("categorías inválidas: " + ", ".join(invalid))
+    if specs and not coverage["test"]:
+        warnings.append("falta un gate de tests")
+    if specs and not (coverage["typecheck"] or coverage["lint"]):
+        warnings.append("falta typecheck o lint")
+
+    results: List[Dict[str, Any]] = []
+    exit_code = 0 if specs and not invalid else 1
+    if getattr(args, "run", False):
+        if not specs:
+            return 1
+        timeout = int(getattr(args, "timeout", 0) or cfg.get("command_timeout", 300))
+        for spec in specs:
+            if not getattr(args, "json", False):
+                print(f"… run {spec['id']} ({spec['category']})")
+            res = run_process(spec["command"], repo_path, timeout=timeout)
+            combined = (res.stdout + "\n" + res.stderr).strip()
+            results.append({
+                "id": spec["id"],
+                "category": spec["category"],
+                "command": spec["command"],
+                "ok": res.ok,
+                "duration_s": round(res.duration_s, 3),
+                "output": truncate(combined, 2000),
+                "timed_out": res.timed_out,
+            })
+            if not getattr(args, "json", False):
+                mark = "✅" if res.ok else "❌"
+                print(f"   {mark} {spec['id']} ({res.duration_s:.1f}s)")
+                if not res.ok:
+                    print(truncate(combined, 2000))
+            exit_code = exit_code or (0 if res.ok else 1)
+
+    if getattr(args, "json", False):
+        print(json.dumps({
+            "repo": repo,
+            "path": str(repo_path),
+            "gates": specs,
+            "categories": categories,
+            "coverage": coverage,
+            "warnings": warnings,
+            "ok": bool(specs) and not invalid and all(r["ok"] for r in results),
+            "results": results,
+        }, ensure_ascii=False, indent=2))
+    else:
+        print(f"🚦 Gates deterministas: {repo}")
+        if specs:
+            for spec in specs:
+                flag = "" if spec["category"] in GATE_CATEGORIES else " ⚠️"
+                detail = f" — {spec['description']}" if spec["description"] else ""
+                print(
+                    f"   [{spec['category']}]{flag} {spec['id']}: "
+                    f"{' '.join(spec['command'])}{detail}"
+                )
+        else:
+            print("   (sin gates configurados)")
+        print("   Categorías: " + (", ".join(categories) or "(ninguna)"))
+        for warning in warnings:
+            print(f"   ⚠️  {warning}")
+    return exit_code
+
+
 def run_ontology(cfg: Dict[str, Any], args: argparse.Namespace) -> int:
     root = Path(cfg["obsidian_harness_dir"]).resolve()
     action = getattr(args, "ontology_command", None)
@@ -3742,6 +3906,14 @@ def build_parser() -> argparse.ArgumentParser:
     status.add_argument("--interval", type=float, default=2.0,
                         help="Segundos entre sondeos (por defecto 2)")
 
+    gates = sub.add_parser("gates", help="Inspecciona o ejecuta los gates deterministas")
+    gates.add_argument("repo", help="Nombre del repositorio")
+    gates.add_argument("--repo-path", help="Ruta exacta (por ejemplo, un worktree)")
+    gates.add_argument("--run", action="store_true", help="Ejecuta los gates")
+    gates.add_argument("--timeout", type=float, default=0,
+                       help="Timeout por gate en segundos (0 = command_timeout)")
+    gates.add_argument("--json", action="store_true", help="Salida JSON")
+
     ontology = sub.add_parser("ontology", help="Gestiona la ontología ligera por proyecto")
     ontology_sub = ontology.add_subparsers(dest="ontology_command")
     onto_init = ontology_sub.add_parser("init", help="Crea el esqueleto de ontología")
@@ -3776,7 +3948,7 @@ def apply_overrides(harness: Harness, args: argparse.Namespace) -> None:
 
 def main(argv: Optional[List[str]] = None) -> None:
     argv = list(sys.argv[1:] if argv is None else argv)
-    if argv and not argv[0].startswith("-") and argv[0] not in {"run", "audit", "check", "guardrails", "evolve", "backfill", "status", "ontology"}:
+    if argv and not argv[0].startswith("-") and argv[0] not in {"run", "audit", "check", "guardrails", "evolve", "backfill", "status", "ontology", "gates"}:
         argv.insert(0, "run")
     elif argv and argv[0].startswith("-") and argv[0] not in {"-h", "--help"}:
         argv.insert(0, "run")
@@ -3842,6 +4014,9 @@ def main(argv: Optional[List[str]] = None) -> None:
 
     if args.command == "status":
         raise SystemExit(run_status(cfg, args))
+
+    if args.command == "gates":
+        raise SystemExit(run_gates(cfg, args))
 
     if args.command == "ontology":
         raise SystemExit(run_ontology(cfg, args))

@@ -163,6 +163,20 @@
           "-v"
         ]
       ],
+      "gates": [
+        {
+          "id": "unit-tests",
+          "category": "test",
+          "command": ["python3", "-m", "unittest", "discover", "-s", "tests", "-v"],
+          "description": "Suite completa del harness"
+        },
+        {
+          "id": "syntax",
+          "category": "typecheck",
+          "command": ["python3", "-m", "py_compile", "harness.py"],
+          "description": "Compilación del motor"
+        }
+      ],
       "eval_commands": [
         [
           "python3",

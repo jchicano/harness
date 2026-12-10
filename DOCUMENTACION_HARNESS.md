@@ -441,3 +441,57 @@ métricas) que se inserta en la sección **ONTOLOGÍA DEL PROYECTO** de los
 prompts, truncado a 1600 caracteres. Si no hay `ontologia.json` o es inválido,
 se inyecta `(sin ontología)` y el flujo continúa con normalidad. No se duplica
 el Markdown completo.
+
+---
+
+## 13. Determinismo y gates
+
+Principio: el repositorio se gobierna con herramientas; el agente solo decide
+lo que ninguna herramienta puede decidir. Cada requisito decidible debe vivir
+en un gate (test, tipos, lint, build, contrato), no solo en un prompt.
+
+### 13.1 Gates por repositorio
+
+```json
+"repos": {
+  "demo": {
+    "gates": [
+      {"id": "unit", "category": "test", "command": ["npm", "test"]},
+      {"id": "types", "category": "typecheck", "command": ["npm", "run", "typecheck"]},
+      {"id": "lint", "category": "lint", "command": ["npm", "run", "lint"]},
+      {"id": "build", "category": "build", "command": ["npm", "run", "build"]}
+    ]
+  }
+}
+```
+
+Categorías: `format`, `lint`, `typecheck`, `test`, `build`, `arch`, `mutation`,
+`runtime`, `other`.
+
+- La verificación ejecuta `verify_commands` + `gates` (sin duplicados) +
+  `eval_commands`; cualquier fallo bloquea la corrida.
+- `python3 harness.py gates <repo>` muestra los gates, su cobertura y avisos.
+- `python3 harness.py gates <repo> --run` los ejecuta en local para un bucle
+  rápido de feedback.
+- `python3 harness.py audit <repo>` avisa si faltan gates de test o de
+  tipos/lint.
+
+### 13.2 Correspondencia con las técnicas
+
+| Técnica | Dónde encaja |
+|---|---|
+| Tipos, estados imposibles, refactors, módulos profundos | Gates `typecheck`/`build` y revisión de diseño |
+| Lint, formato, fronteras de importación, código muerto | Gates `lint`, `format`, `arch` |
+| Integración/e2e, golden, property-based, contratos, mutación | Gates `test` y `mutation` |
+| Métodos formales (TLA+, Lean, Z3) | Gate `other` con el comando del proyecto; el harness no lo implementa |
+| Runtime, invariantes, simulación determinista | Verificación + invariantes de la ontología + trazas |
+| Gates de CI, builds reproducibles, bucles rápidos | `gates --run`, worktrees y verificación determinista |
+| Juicio del agente (reglas, skills, prompts) | Solo para lo no decidible; debe medirse |
+
+### 13.3 Reglas, skills y evals
+
+Las reglas y skills se reservan para lo que ninguna herramienta puede decidir:
+criterio de diseño, estilo, decisiones ambiguas. Toda regla o skill nueva debe
+medirse: compara corridas con y sin ella usando `runs/` (outcome, verificación,
+coste y duración); `evolve` resume las trazas. Si no mejora los resultados, se
+retira. No se añaden reglas en prosa para cosas que ya cubre un gate.

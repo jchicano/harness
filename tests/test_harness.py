@@ -987,6 +987,148 @@ class AuditTests(unittest.TestCase):
             self.assertTrue(quality["eval/aceptación"]["ok"])
 
 
+class DeterministicGatesTests(unittest.TestCase):
+    """Gates deterministas: configuración, CLI y auditoría."""
+
+    def _cfg(self, gates=None, verify=None):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        base = root / "projects"
+        (base / "demo").mkdir(parents=True)
+        obsidian = root / "vault"
+        (obsidian / "Memoria").mkdir(parents=True)
+        (obsidian / "Proyectos").mkdir(parents=True)
+        cfg = {
+            "version": 2,
+            "base_projects": str(base),
+            "obsidian_harness_dir": str(obsidian),
+            "default_preset": "eco",
+            "presets": {
+                "base": {
+                    "builder": {"cli": "python3"},
+                    "planner": {"cli": "python3"},
+                    "reviewer": {"cli": "python3"},
+                },
+                "eco": {"extends": "base"},
+            },
+            "blocked_patterns": ["rm -rf /"],
+            "forbidden_diff_patterns": ["pdb.set_trace()"],
+            "require_clean_tree": True,
+            "trace_redaction": True,
+            "max_verify_retries": 2,
+            "max_review_rounds": 1,
+            "command_timeout": 30,
+            "repos": {
+                "demo": {
+                    "verify_commands": verify or [],
+                    "gates": gates or [],
+                },
+            },
+        }
+        return cfg
+
+    def _args(self, **overrides):
+        import argparse
+
+        values = {
+            "repo": "demo", "repo_path": None, "run": False, "json": True,
+            "timeout": 0,
+        }
+        values.update(overrides)
+        return argparse.Namespace(**values)
+
+    def _run(self, cfg, **overrides):
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
+            code = harness.run_gates(cfg, self._args(**overrides))
+        return code, out.getvalue()
+
+    def test_verify_commands_merges_gates_and_dedupes(self):
+        cfg = self._cfg(
+            verify=[["python3", "-c", "pass"]],
+            gates=[
+                {"id": "same", "category": "test",
+                 "command": ["python3", "-c", "pass"]},
+                {"id": "extra", "category": "lint", "command": ["echo", "x"]},
+            ],
+        )
+
+        commands = harness.verify_commands_for(cfg, "demo")
+
+        self.assertEqual(
+            commands,
+            [["python3", "-c", "pass"], ["echo", "x"]],
+        )
+
+    def test_gate_specs_normalize_and_skip_invalid(self):
+        cfg = self._cfg(gates=[
+            "no-es-un-gate",
+            {"id": "vacio", "category": "test", "command": []},
+            {"id": "texto", "category": "TEST", "command": "python3 -c pass"},
+            {"category": "lint", "command": ["true"]},
+        ])
+
+        specs = harness.repo_gate_specs(cfg, "demo")
+
+        self.assertEqual([spec["id"] for spec in specs], ["texto", "gate-4"])
+        self.assertEqual(specs[0]["command"], ["python3", "-c", "pass"])
+        self.assertEqual(specs[0]["category"], "test")
+        self.assertEqual(specs[1]["category"], "lint")
+
+    def test_gates_cli_reports_coverage_and_warnings(self):
+        cfg = self._cfg(gates=[
+            {"id": "unit", "category": "test", "command": ["python3", "-c", "pass"]},
+        ])
+
+        code, output = self._run(cfg)
+
+        payload = json.loads(output)
+        self.assertEqual(code, 0)
+        self.assertTrue(payload["ok"])
+        self.assertTrue(payload["coverage"]["test"])
+        self.assertFalse(payload["coverage"]["typecheck"])
+        self.assertTrue(any("typecheck o lint" in w for w in payload["warnings"]))
+
+    def test_gates_cli_run_executes_and_fails(self):
+        cfg = self._cfg(gates=[
+            {"id": "pass", "category": "test", "command": ["python3", "-c", "pass"]},
+            {"id": "fail", "category": "build",
+             "command": ["python3", "-c", "import sys; sys.exit(3)"]},
+        ])
+
+        code, output = self._run(cfg, run=True)
+
+        payload = json.loads(output)
+        self.assertEqual(code, 1)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(
+            [result["ok"] for result in payload["results"]], [True, False]
+        )
+
+    def test_gates_cli_without_gates_exits_nonzero(self):
+        cfg = self._cfg()
+
+        code, output = self._run(cfg)
+
+        self.assertEqual(code, 1)
+        self.assertFalse(json.loads(output)["ok"])
+
+    def test_audit_reports_gate_coverage(self):
+        cfg = self._cfg(gates=[
+            {"id": "unit", "category": "test", "command": ["python3", "-c", "pass"]},
+        ])
+
+        audit = harness.run_audit(cfg, "demo")
+        quality = {check["name"]: check for check in audit["checks"]
+                   if check["category"] == "Calidad"}
+
+        self.assertTrue(quality["gates deterministas"]["ok"])
+        self.assertTrue(quality["gate de tests"]["ok"])
+        self.assertFalse(quality["gate de tipos o lint"]["ok"])
+        self.assertTrue(quality["categorías de gates válidas"]["ok"])
+
+
 class GuardrailsCommandTests(unittest.TestCase):
     """Auditoría determinista de la config viva de OpenCode (sin red)."""
 
@@ -1822,6 +1964,17 @@ class PhaseBudgetAndPromptTests(unittest.TestCase):
         self.assertNotIn("ejecuta la verificación local", build)
         self.assertIn("verificación determinista", refine)
         self.assertNotIn("vuelve a ejecutar la verificación local", refine)
+
+    def test_prompts_push_decidable_work_into_gates(self):
+        runner = self._runner()
+        diff = harness.DiffSnapshot(text="diff", hash="h", files=["a.py"])
+
+        self.assertIn("gate", runner.plan_prompt().lower())
+        self.assertIn("gate", runner.build_prompt("plan").lower())
+        review = runner.review_prompt("plan", diff).lower()
+        self.assertIn("criterio decidible", review)
+        self.assertIn("gate", review)
+        self.assertIn("gates deterministas", runner._preamble().lower())
 
 
 class HarnessBlockedParserTests(unittest.TestCase):
