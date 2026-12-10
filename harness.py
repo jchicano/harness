@@ -27,6 +27,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -3640,6 +3641,225 @@ def run_status(cfg: Dict[str, Any], args: argparse.Namespace) -> int:
 # CLI
 # ---------------------------------------------------------------------------
 
+def load_eval_spec(cfg: Dict[str, Any], name: str, obsidian: Path) -> Dict[str, Any]:
+    """Carga y normaliza una especificación de eval del config."""
+    evals = cfg.get("evals") or {}
+    raw = evals.get(name)
+    if not isinstance(raw, dict):
+        raise ValueError(f"eval desconocido: {name}")
+    repo = str(raw.get("repo") or "").strip()
+    if not repo:
+        raise ValueError(f"eval '{name}' no declara repo")
+    variants = raw.get("variants")
+    if not isinstance(variants, list) or not variants:
+        raise ValueError(f"eval '{name}' no declara variantes")
+    normalized: List[Dict[str, str]] = []
+    seen: set = set()
+    for index, variant in enumerate(variants):
+        if not isinstance(variant, dict):
+            raise ValueError(f"eval '{name}': variante {index + 1} inválida")
+        variant_name = str(variant.get("name") or f"variant-{index + 1}")
+        if variant_name in seen:
+            raise ValueError(f"eval '{name}': variante duplicada '{variant_name}'")
+        seen.add(variant_name)
+        item = {"name": variant_name}
+        for key in ("skill", "model", "agent", "mode"):
+            if variant.get(key):
+                item[key] = str(variant[key])
+        normalized.append(item)
+    return {
+        "name": name,
+        "repo": repo,
+        "preset": str(raw.get("preset") or cfg.get("default_preset", "eco")),
+        "mode": str(raw.get("mode") or ""),
+        "meta": Path(obsidian) / "Evals" / name / "meta.md",
+        "variants": normalized,
+    }
+
+
+def eval_command(spec: Dict[str, Any], variant: Dict[str, str],
+                 worktree: Path, meta: Path) -> List[str]:
+    command = [
+        sys.executable, str(HARNESS_DIR / "harness.py"), "run", spec["repo"],
+        "--repo-path", str(worktree), "--repo-name", spec["repo"],
+        "--meta", str(meta), "--preset", spec["preset"], "--yes",
+    ]
+    for source in (spec, variant):
+        mode = source.get("mode")
+        if mode:
+            command += ["--mode", mode]
+        skill = source.get("skill")
+        if skill:
+            command += ["--skill", skill]
+        model = source.get("model")
+        if model:
+            command += ["--model-builder", model]
+        agent = source.get("agent")
+        if agent:
+            command += ["--agent-builder", agent]
+    return command
+
+
+def eval_git(args: List[str], cwd: Path, timeout: int = 120) -> ProcessResult:
+    return run_process(["git"] + args, cwd, timeout=timeout)
+
+
+def run_eval_child(command: List[str], cwd: Path, timeout: int) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        command, cwd=cwd, capture_output=True, text=True, timeout=timeout,
+    )
+
+
+def _eval_trace_path(output: str) -> Optional[Path]:
+    match = re.search(r"Traza:\s*(.+?\.json)", output or "")
+    return Path(match.group(1)) if match else None
+
+
+def _eval_trace_metrics(path: Optional[Path]) -> Dict[str, Any]:
+    if path is None or not path.exists():
+        return {"outcome": "unknown", "verified": False, "cost": 0.0, "run_id": ""}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {"outcome": "unknown", "verified": False, "cost": 0.0, "run_id": ""}
+    cost = 0.0
+    for step in data.get("steps") or []:
+        try:
+            cost += float(step.get("cost") or 0.0)
+        except (TypeError, ValueError):
+            continue
+    verification = data.get("verification") or {}
+    return {
+        "outcome": data.get("outcome") or "unknown",
+        "verified": bool(verification.get("ok")),
+        "cost": round(cost, 4),
+        "run_id": data.get("run_id") or "",
+    }
+
+
+def run_eval(cfg: Dict[str, Any], args: argparse.Namespace) -> int:
+    """Ejecuta un eval A/B de skills/reglas/modelos sobre tareas del vault."""
+    name = (getattr(args, "name", "") or "").strip()
+    obsidian = Path(cfg["obsidian_harness_dir"]).resolve()
+    try:
+        spec = load_eval_spec(cfg, name, obsidian)
+    except ValueError as exc:
+        print(f"❌ {exc}", file=sys.stderr)
+        return 2
+    if not spec["meta"].exists():
+        print(f"❌ No existe la meta del eval: {spec['meta']}", file=sys.stderr)
+        return 2
+    repo_path = Path(cfg["base_projects"]).resolve() / spec["repo"]
+    if not is_git_repo(repo_path):
+        print(f"❌ El repo del eval no es git: {repo_path}", file=sys.stderr)
+        return 2
+
+    stamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+    plan: List[Dict[str, Any]] = []
+    for variant in spec["variants"]:
+        branch = f"eval/{name}-{variant['name']}-{stamp}"
+        worktree = Path(tempfile.mkdtemp(
+            prefix=f"harness-eval-{name}-{variant['name']}-"
+        ))
+        worktree.rmdir()
+        plan.append({
+            "variant": variant["name"],
+            "branch": branch,
+            "worktree": worktree,
+            "command": eval_command(spec, variant, worktree, spec["meta"]),
+        })
+
+    if getattr(args, "dry_run", False):
+        print(f"🧪 Eval (dry-run): {name} · repo={spec['repo']}")
+        print(f"   meta: {spec['meta']}")
+        for entry in plan:
+            print(f"   {entry['variant']}: {' '.join(entry['command'])}")
+        return 0
+
+    if not ask_human_approval(
+        f"Ejecutar eval '{name}' ({len(plan)} variantes) sobre {repo_path}",
+        assume_yes=getattr(args, "yes", False),
+    ):
+        return 2
+
+    timeout = int(getattr(args, "timeout", 0) or 3600)
+    results: List[Dict[str, Any]] = []
+    for entry in plan:
+        print(f"… eval {entry['variant']} ({entry['branch']})")
+        add = eval_git(
+            ["worktree", "add", "-b", entry["branch"], str(entry["worktree"]), "HEAD"],
+            repo_path,
+        )
+        if not add.ok:
+            results.append({
+                "variant": entry["variant"],
+                "ok": False,
+                "error": (add.stderr or add.stdout).strip(),
+                "outcome": "unknown",
+                "verified": False,
+                "cost": 0.0,
+                "duration_s": 0.0,
+                "trace": "",
+            })
+            continue
+        started = time.monotonic()
+        try:
+            child = run_eval_child(entry["command"], entry["worktree"], timeout)
+            returncode = child.returncode
+            output = (child.stdout or "") + "\n" + (child.stderr or "")
+        except subprocess.TimeoutExpired:
+            returncode = 124
+            output = "timeout"
+        duration = round(time.monotonic() - started, 1)
+        trace = _eval_trace_path(output)
+        metrics = _eval_trace_metrics(trace)
+        results.append({
+            "variant": entry["variant"],
+            "ok": returncode == 0 and metrics["verified"],
+            "returncode": returncode,
+            "outcome": metrics["outcome"],
+            "verified": metrics["verified"],
+            "cost": metrics["cost"],
+            "duration_s": duration,
+            "trace": str(trace) if trace else "",
+        })
+        if getattr(args, "keep", False):
+            print(f"   worktree conservado: {entry['worktree']}")
+        else:
+            eval_git(["worktree", "remove", "--force", str(entry["worktree"])], repo_path)
+            eval_git(["branch", "-D", entry["branch"]], repo_path)
+
+    report = {
+        "eval": name,
+        "repo": spec["repo"],
+        "preset": spec["preset"],
+        "meta": str(spec["meta"]),
+        "started_at": stamp,
+        "results": results,
+        "ok": bool(results) and all(item["ok"] for item in results),
+    }
+    results_dir = obsidian / "Evals" / name / "results"
+    results_dir.mkdir(parents=True, exist_ok=True)
+    report_path = results_dir / f"{stamp}.json"
+    write_json_atomic(report_path, report)
+
+    if getattr(args, "json", False):
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        print(f"🧪 Eval: {name} · repo={spec['repo']}")
+        for item in results:
+            mark = "✅" if item["ok"] else "❌"
+            print(
+                f"   {mark} {item['variant']}: {item['outcome']} · "
+                f"verificado={item['verified']} · {item['duration_s']}s · "
+                f"coste={item['cost']}"
+            )
+            if item.get("error"):
+                print(f"      {item['error']}")
+        print(f"   Informe: {report_path}")
+    return 0 if report["ok"] else 1
+
+
 def run_gates(cfg: Dict[str, Any], args: argparse.Namespace) -> int:
     """Inspecciona o ejecuta los gates deterministas de un repositorio."""
     repo = (getattr(args, "repo", "") or "").strip()
@@ -3914,6 +4134,17 @@ def build_parser() -> argparse.ArgumentParser:
                        help="Timeout por gate en segundos (0 = command_timeout)")
     gates.add_argument("--json", action="store_true", help="Salida JSON")
 
+    evaluator = sub.add_parser("eval", help="Ejecuta un eval A/B de skills, reglas o modelos")
+    evaluator.add_argument("name", help="Nombre del eval declarado en config.json")
+    evaluator.add_argument("--yes", action="store_true", help="No pidas aprobación")
+    evaluator.add_argument("--dry-run", action="store_true",
+                           help="Muestra el plan sin crear worktrees ni ejecutar agentes")
+    evaluator.add_argument("--keep", action="store_true",
+                           help="Conserva los worktrees de cada variante")
+    evaluator.add_argument("--timeout", type=float, default=0,
+                           help="Timeout por variante en segundos (0 = 3600)")
+    evaluator.add_argument("--json", action="store_true", help="Salida JSON")
+
     ontology = sub.add_parser("ontology", help="Gestiona la ontología ligera por proyecto")
     ontology_sub = ontology.add_subparsers(dest="ontology_command")
     onto_init = ontology_sub.add_parser("init", help="Crea el esqueleto de ontología")
@@ -3948,7 +4179,7 @@ def apply_overrides(harness: Harness, args: argparse.Namespace) -> None:
 
 def main(argv: Optional[List[str]] = None) -> None:
     argv = list(sys.argv[1:] if argv is None else argv)
-    if argv and not argv[0].startswith("-") and argv[0] not in {"run", "audit", "check", "guardrails", "evolve", "backfill", "status", "ontology", "gates"}:
+    if argv and not argv[0].startswith("-") and argv[0] not in {"run", "audit", "check", "guardrails", "evolve", "backfill", "status", "ontology", "gates", "eval"}:
         argv.insert(0, "run")
     elif argv and argv[0].startswith("-") and argv[0] not in {"-h", "--help"}:
         argv.insert(0, "run")
@@ -4017,6 +4248,9 @@ def main(argv: Optional[List[str]] = None) -> None:
 
     if args.command == "gates":
         raise SystemExit(run_gates(cfg, args))
+
+    if args.command == "eval":
+        raise SystemExit(run_eval(cfg, args))
 
     if args.command == "ontology":
         raise SystemExit(run_ontology(cfg, args))

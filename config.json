@@ -362,6 +362,22 @@
       ]
     }
   },
+  "evals": {
+    "slugify-skill": {
+      "repo": "harness-sandbox",
+      "preset": "eco",
+      "mode": "standard",
+      "variants": [
+        {
+          "name": "baseline"
+        },
+        {
+          "name": "con-skill",
+          "skill": "feature-nueva"
+        }
+      ]
+    }
+  },
   "blocked_patterns": [
     "rm -rf /",
     "git push --force",

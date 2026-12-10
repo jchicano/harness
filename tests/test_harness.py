@@ -8,6 +8,7 @@ diff, seguridad, veredicto, memoria, auditoría y evolución).
 
 from __future__ import annotations
 
+import argparse
 import io
 import json
 import os
@@ -1127,6 +1128,126 @@ class DeterministicGatesTests(unittest.TestCase):
         self.assertTrue(quality["gate de tests"]["ok"])
         self.assertFalse(quality["gate de tipos o lint"]["ok"])
         self.assertTrue(quality["categorías de gates válidas"]["ok"])
+
+
+class EvalRunnerTests(unittest.TestCase):
+    """Eval A/B: plan, ejecución, informe y limpieza de worktrees."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        self.base = root / "projects"
+        self.base.mkdir()
+        self.repo = self.base / "demo"
+        self.repo.mkdir()
+        init_git_repo(self.repo)
+        self.obsidian = root / "vault"
+        self.meta = self.obsidian / "Evals" / "demo" / "meta.md"
+        self.meta.parent.mkdir(parents=True)
+        self.meta.write_text("# Meta demo\n", encoding="utf-8")
+        self.cfg = {
+            "base_projects": str(self.base),
+            "obsidian_harness_dir": str(self.obsidian),
+            "default_preset": "eco",
+            "evals": {
+                "demo": {
+                    "repo": "demo",
+                    "preset": "eco",
+                    "mode": "standard",
+                    "variants": [
+                        {"name": "baseline"},
+                        {"name": "con-skill", "skill": "feature-nueva"},
+                    ],
+                },
+            },
+        }
+
+    def _args(self, **overrides):
+        values = {
+            "name": "demo", "yes": True, "dry_run": False, "keep": False,
+            "timeout": 0, "json": False,
+        }
+        values.update(overrides)
+        return argparse.Namespace(**values)
+
+    def _fake_child(self, returncode=0, outcome="success", verified=True):
+        counter = {"value": 0}
+
+        def child(command, cwd, timeout):
+            counter["value"] += 1
+            trace = Path(self.tmp.name) / f"trace-{counter['value']}.json"
+            trace.write_text(json.dumps({
+                "run_id": f"run-{counter['value']}",
+                "outcome": outcome,
+                "verification": {"ok": verified},
+                "steps": [{"cost": 0.01}],
+            }), encoding="utf-8")
+            return argparse.Namespace(
+                returncode=returncode, stdout=f"Traza: {trace}\n", stderr="",
+            )
+
+        return child
+
+    def test_dry_run_does_not_touch_git(self):
+        with mock.patch("harness.eval_git") as git:
+            out = io.StringIO()
+            with mock.patch("sys.stdout", out):
+                code = harness.run_eval(self.cfg, self._args(dry_run=True))
+
+        self.assertEqual(code, 0)
+        git.assert_not_called()
+        self.assertIn("--skill feature-nueva", out.getvalue())
+
+    def test_runs_variants_and_writes_report(self):
+        calls = []
+
+        def fake_git(args, cwd, timeout=120):
+            calls.append(args)
+            return harness.ProcessResult(ok=True, stdout="", stderr="", duration_s=0.0)
+
+        with mock.patch("harness.eval_git", side_effect=fake_git), \
+                mock.patch("harness.run_eval_child",
+                           side_effect=self._fake_child()):
+            out = io.StringIO()
+            with mock.patch("sys.stdout", out):
+                code = harness.run_eval(self.cfg, self._args())
+
+        self.assertEqual(code, 0)
+        reports = list((self.obsidian / "Evals" / "demo" / "results").glob("*.json"))
+        self.assertEqual(len(reports), 1)
+        report = json.loads(reports[0].read_text(encoding="utf-8"))
+        self.assertEqual(len(report["results"]), 2)
+        self.assertTrue(report["ok"])
+        self.assertTrue(all(item["verified"] for item in report["results"]))
+        self.assertEqual(sum(1 for c in calls if c[0] == "worktree" and c[1] == "add"), 2)
+        self.assertEqual(sum(1 for c in calls if c[0] == "worktree" and c[1] == "remove"), 2)
+
+    def test_failed_variant_exits_nonzero(self):
+        with mock.patch("harness.eval_git",
+                        return_value=harness.ProcessResult(ok=True, stdout="", stderr="", duration_s=0.0)), \
+                mock.patch("harness.run_eval_child",
+                           side_effect=self._fake_child(
+                               returncode=1, outcome="failed_review", verified=False)):
+            with mock.patch("sys.stdout", io.StringIO()):
+                code = harness.run_eval(self.cfg, self._args())
+
+        self.assertEqual(code, 1)
+        reports = list((self.obsidian / "Evals" / "demo" / "results").glob("*.json"))
+        report = json.loads(reports[0].read_text(encoding="utf-8"))
+        self.assertFalse(report["ok"])
+
+    def test_missing_meta_fails(self):
+        self.meta.unlink()
+
+        code = harness.run_eval(self.cfg, self._args())
+
+        self.assertEqual(code, 2)
+
+    def test_unknown_or_invalid_eval_fails(self):
+        self.assertEqual(harness.run_eval(self.cfg, self._args(name="nope")), 2)
+        self.cfg["evals"]["demo"]["variants"] = []
+        self.assertEqual(harness.run_eval(self.cfg, self._args()), 2)
 
 
 class GuardrailsCommandTests(unittest.TestCase):

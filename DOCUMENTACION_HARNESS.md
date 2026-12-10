@@ -495,3 +495,57 @@ criterio de diseño, estilo, decisiones ambiguas. Toda regla o skill nueva debe
 medirse: compara corridas con y sin ella usando `runs/` (outcome, verificación,
 coste y duración); `evolve` resume las trazas. Si no mejora los resultados, se
 retira. No se añaden reglas en prosa para cosas que ya cubre un gate.
+
+---
+
+## 14. Evals de reglas, skills y modelos
+
+Las reglas, skills y prompts son la parte que no puede decidir una herramienta.
+Para no acumular prose sin evidencia, cada variante debe medirse contra una
+baseline con las mismas tareas.
+
+### 14.1 Definición
+
+En `config.json`:
+
+```json
+"evals": {
+  "slugify-skill": {
+    "repo": "harness-sandbox",
+    "preset": "eco",
+    "mode": "standard",
+    "variants": [
+      {"name": "baseline"},
+      {"name": "con-skill", "skill": "feature-nueva"}
+    ]
+  }
+}
+```
+
+La tarea vive en `<obsidian>/Evals/<nombre>/meta.md`. Cada variante puede
+sobrescribir `skill`, `model`, `agent` y `mode`.
+
+### 14.2 Comandos
+
+```bash
+python3 harness.py eval slugify-skill --dry-run   # muestra el plan, sin gastar
+python3 harness.py eval slugify-skill --yes       # ejecuta baseline y variantes
+python3 harness.py eval slugify-skill --keep      # conserva los worktrees
+python3 harness.py eval slugify-skill --json      # informe JSON
+```
+
+Cada variante se ejecuta en un worktree limpio y temporal del repo, y se borra
+al terminar (salvo `--keep`). Los informes quedan en
+`<obsidian>/Evals/<nombre>/results/<timestamp>.json`.
+
+### 14.3 Qué mide
+
+- `outcome` y `verificado`: si la corrida terminó en éxito y pasó los gates.
+- `coste`: suma de coste de los pasos de la traza.
+- `duración`: tiempo de pared por variante.
+- `trace`: ruta de la traza completa para inspección.
+
+Interpretación: una skill o regla solo se mantiene si mejora el resultado
+verificado sin disparar coste o duración. Si no hay mejora medible, se retira.
+Los evals consumen modelos y tiempo: usa `--dry-run` para revisar el plan antes
+de lanzarlos.
