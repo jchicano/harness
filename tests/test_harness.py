@@ -807,6 +807,96 @@ class OntologyTests(unittest.TestCase):
         self.assertIn("ONTOLOGÍA DEL PROYECTO", block)
         self.assertIn("Proyecto: demo", block)
 
+    def _sample_v2(self):
+        data = self._sample()
+        data["version"] = 2
+        data["actors"] = [
+            {
+                "id": "usuario", "label": "Usuario", "kind": "human",
+                "description": "Persona que usa el panel.",
+            },
+        ]
+        data["states"] = [
+            {
+                "entity": "pedido", "field": "estado", "type": "enum",
+                "values": ["nuevo", "pagado"],
+                "description": "Estado del pedido.",
+            },
+            {
+                "entity": "pedido", "field": "totalBalance", "type": "float",
+                "unit": "EUR", "range": [0, 10000],
+                "description": "Importe del pedido.",
+            },
+        ]
+        data["invariants"] = [
+            {
+                "id": "total-no-negativo",
+                "statement": "El total nunca es negativo.",
+                "severity": "high",
+            },
+        ]
+        data["events"] = [
+            {
+                "id": "crear-pedido",
+                "trigger": "El usuario confirma el pedido.",
+                "effect": "Se crea un pedido nuevo.",
+                "description": "Alta de pedido.",
+            },
+        ]
+        return data
+
+    def test_v2_sections_validate_and_render(self):
+        data = self._sample_v2()
+
+        self.assertEqual(harness.validate_ontology(data), [])
+        markdown = harness.render_ontology_markdown(data)
+        for needle in (
+            "## Actores", "## Estados", "## Invariantes", "## Eventos",
+            "total-no-negativo", "pedido.estado",
+        ):
+            self.assertIn(needle, markdown)
+        prompt = harness.ontology_prompt_text(data)
+        self.assertIn("Actores: usuario (human)", prompt)
+        self.assertIn("pedido.estado:enum", prompt)
+        self.assertIn("El total nunca es negativo.", prompt)
+
+    def test_v2_reports_concrete_errors(self):
+        cases = [
+            ("kind", lambda d: d["actors"][0].update(kind="robot")),
+            ("slug", lambda d: d["actors"][0].update(id="Usuario!")),
+            ("concepto existente",
+             lambda d: d["states"][0].update(entity="fantasma")),
+            ("range", lambda d: d["states"][1].update(range=[10, 0])),
+            ("values", lambda d: d["states"][0].update(values=[])),
+            ("severity",
+             lambda d: d["invariants"][0].update(severity="critical")),
+            ("trigger", lambda d: d["events"][0].update(trigger="")),
+            ("duplicado", lambda d: d["events"].append(dict(d["events"][0]))),
+        ]
+        for needle, mutate in cases:
+            with self.subTest(needle=needle):
+                data = self._sample_v2()
+                mutate(data)
+                errors = harness.validate_ontology(data)
+                self.assertTrue(
+                    any(needle in error for error in errors), (needle, errors)
+                )
+
+    def test_v1_is_still_valid(self):
+        data = self._sample()
+
+        self.assertEqual(data["version"], 1)
+        self.assertEqual(harness.validate_ontology(data), [])
+
+    def test_init_creates_v2_with_empty_sections(self):
+        code, _ = self._run("init")
+
+        self.assertEqual(code, 0)
+        data = self._read()
+        self.assertEqual(data["version"], 2)
+        for key in ("actors", "states", "invariants", "events"):
+            self.assertEqual(data[key], [])
+
 
 class AuditTests(unittest.TestCase):
     def test_audit_reports_checks(self):

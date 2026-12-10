@@ -324,9 +324,17 @@ proyecto, sus relaciones, mappings, métricas, lineage y certificación.
 
 ```json
 {
-  "version": 1,
+  "version": 2,
   "project": "demo",
   "updated_at": "2026-12-09T23:00:00+01:00",
+  "actors": [
+    {
+      "id": "usuario",
+      "label": "Usuario",
+      "kind": "human",
+      "description": "Persona que usa el panel."
+    }
+  ],
   "concepts": [
     {
       "id": "pedido",
@@ -334,6 +342,41 @@ proyecto, sus relaciones, mappings, métricas, lineage y certificación.
       "aliases": ["order"],
       "description": "Solicitud de compra de un cliente.",
       "tags": ["dominio"]
+    }
+  ],
+  "states": [
+    {
+      "entity": "pedido",
+      "field": "estado",
+      "type": "enum",
+      "values": ["nuevo", "pagado"],
+      "unit": null,
+      "range": null,
+      "description": "Estado del pedido."
+    },
+    {
+      "entity": "pedido",
+      "field": "total",
+      "type": "float",
+      "values": null,
+      "unit": "EUR",
+      "range": [0, 10000],
+      "description": "Importe del pedido."
+    }
+  ],
+  "invariants": [
+    {
+      "id": "total-no-negativo",
+      "statement": "El total nunca es negativo.",
+      "severity": "high"
+    }
+  ],
+  "events": [
+    {
+      "id": "crear-pedido",
+      "trigger": "El usuario confirma el pedido.",
+      "effect": "Se crea un pedido nuevo.",
+      "description": "Alta de pedido."
     }
   ],
   "relations": [
@@ -354,6 +397,10 @@ proyecto, sus relaciones, mappings, métricas, lineage y certificación.
 
 Vocabularios cerrados:
 
+- `actor.kind`: `human`, `system`, `agent`, `external`.
+- `state.type`: `bool`, `int`, `float`, `string`, `enum`. Con `enum`, `values`
+  es obligatorio; con `int`/`float`, `range` es opcional.
+- `invariant.severity`: `low`, `medium`, `high`.
 - `relation.type`: `part_of`, `depends_on`, `implements`, `measures`, `owned_by`.
 - `mapping.kind`: `code`, `doc`, `metric`, `run` (con `kind: metric`, el
   `target` debe ser un `metrics[].id` existente).
@@ -361,12 +408,15 @@ Vocabularios cerrados:
 - `lineage.source`: `human`, `agent`, `run`, `import`.
 - `certification.status`: `draft`, `certified`.
 
-Reglas de validación: `concepts[].id` y `metrics[].id` únicos; `relations.from`
-y `relations.to` deben existir como conceptos; `mappings.source` debe existir
-como concepto; `direction`, `kind`, `type`, `source` y `status` dentro del
-vocabulario; `confidence` entre 0 y 1; `target` numérico o `null`; fechas ISO
+Reglas de validación: `actors[].id`, `concepts[].id`, `metrics[].id`,
+`invariants[].id`, `events[].id` y cada par `(state.entity, state.field)` son
+únicos; `relations.from`/`relations.to` y `states[].entity` deben existir como
+conceptos; `mappings.source` debe existir como concepto; `direction`, `kind`,
+`type`, `source`, `status`, `severity` y `kind` de actor dentro del vocabulario;
+`confidence` entre 0 y 1; `target` numérico o `null`; `range` con `min <= max`
+solo en `int`/`float`; `enum` con `values` no vacío y sin duplicados; fechas ISO
 válidas en `updated_at` y `certification.certified_at`; al certificar, `by` y
-`at` son obligatorios.
+`at` son obligatorios. La versión 1 sigue aceptándose; `init` genera versión 2.
 
 ### 12.2 Comandos
 
@@ -386,7 +436,8 @@ certificación añade una entrada en `lineage` con `source: human` y la fecha.
 ### 12.3 Inyección en prompts
 
 `Memory.read_context` añade `Context.ontology` con un resumen compacto
-(proyecto, certificación, conceptos y métricas) que se inserta en la sección
-**ONTOLOGÍA DEL PROYECTO** de los prompts, truncado a 1200 caracteres. Si no
-hay `ontologia.json` o es inválido, se inyecta `(sin ontología)` y el flujo
-continúa con normalidad. No se duplica el Markdown completo.
+(proyecto, certificación, conceptos, actores, estados, invariantes clave y
+métricas) que se inserta en la sección **ONTOLOGÍA DEL PROYECTO** de los
+prompts, truncado a 1600 caracteres. Si no hay `ontologia.json` o es inválido,
+se inyecta `(sin ontología)` y el flujo continúa con normalidad. No se duplica
+el Markdown completo.

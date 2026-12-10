@@ -789,7 +789,8 @@ def format_instinct(score: int, seen: int, rule: str, scope: str = "") -> str:
 # Ontología por proyecto (capa ligera, solo stdlib)
 # ---------------------------------------------------------------------------
 
-ONTOLOGY_VERSION = 1
+ONTOLOGY_VERSION = 2
+ONTOLOGY_SUPPORTED_VERSIONS = {1, 2}
 ONTOLOGY_RELATION_TYPES = {
     "part_of", "depends_on", "implements", "measures", "owned_by",
 }
@@ -797,7 +798,12 @@ ONTOLOGY_MAPPING_KINDS = {"code", "doc", "metric", "run"}
 ONTOLOGY_METRIC_DIRECTIONS = {"up", "down", "neutral"}
 ONTOLOGY_LINEAGE_SOURCES = {"human", "agent", "run", "import"}
 ONTOLOGY_CERTIFICATION_STATES = {"draft", "certified"}
-ONTOLOGY_PROMPT_LIMIT = 1200
+ONTOLOGY_ACTOR_KINDS = {"human", "system", "agent", "external"}
+ONTOLOGY_STATE_TYPES = {"bool", "int", "float", "string", "enum"}
+ONTOLOGY_INVARIANT_SEVERITIES = {"low", "medium", "high"}
+ONTOLOGY_PROMPT_LIMIT = 1600
+ONTOLOGY_NAME_RE = re.compile(r"^[a-z][a-z0-9_-]*$")
+ONTOLOGY_FIELD_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9_-]*$")
 
 
 def ontology_paths(root: Path, proyecto: str) -> Tuple[Path, Path]:
@@ -812,7 +818,11 @@ def empty_ontology(proyecto: str) -> Dict[str, Any]:
         "version": ONTOLOGY_VERSION,
         "project": proyecto,
         "updated_at": now_iso(),
+        "actors": [],
         "concepts": [],
+        "states": [],
+        "invariants": [],
+        "events": [],
         "relations": [],
         "mappings": [],
         "metrics": [],
@@ -862,9 +872,10 @@ def validate_ontology(data: Any) -> List[str]:
     version = data.get("version")
     if isinstance(version, bool) or not isinstance(version, int):
         errors.append("version debe ser un entero")
-    elif version != ONTOLOGY_VERSION:
+    elif version not in ONTOLOGY_SUPPORTED_VERSIONS:
         errors.append(
-            f"version no soportada: {version} (esperado {ONTOLOGY_VERSION})"
+            f"version no soportada: {version} "
+            f"(soportadas {sorted(ONTOLOGY_SUPPORTED_VERSIONS)})"
         )
 
     project = data.get("project")
@@ -1028,6 +1039,165 @@ def validate_ontology(data: Any) -> List[str]:
         if not isinstance(entry.get("note"), str):
             errors.append(f"{tag}.note debe ser un texto")
 
+    # -- actors -----------------------------------------------------------
+    actors = data.get("actors")
+    if actors is None:
+        actors = []
+    elif not isinstance(actors, list):
+        errors.append("actors debe ser una lista")
+        actors = []
+    actor_ids: set = set()
+    for index, actor in enumerate(actors):
+        tag = f"actors[{index}]"
+        if not isinstance(actor, dict):
+            errors.append(f"{tag} debe ser un objeto")
+            continue
+        aid = actor.get("id")
+        if not isinstance(aid, str) or not ONTOLOGY_NAME_RE.match(aid):
+            errors.append(
+                f"{tag}.id debe ser un slug (minúsculas, números, _ o -)"
+            )
+        elif aid in actor_ids:
+            errors.append(f"id de actor duplicado: {aid}")
+        else:
+            actor_ids.add(aid)
+        label = actor.get("label")
+        if not isinstance(label, str) or not label.strip():
+            errors.append(f"{tag}.label debe ser un texto no vacío")
+        if actor.get("kind") not in ONTOLOGY_ACTOR_KINDS:
+            errors.append(
+                f"{tag}.kind inválido: {actor.get('kind')!r} "
+                f"(usa {sorted(ONTOLOGY_ACTOR_KINDS)})"
+            )
+        if not isinstance(actor.get("description"), str):
+            errors.append(f"{tag}.description debe ser un texto")
+
+    # -- states -----------------------------------------------------------
+    states = data.get("states")
+    if states is None:
+        states = []
+    elif not isinstance(states, list):
+        errors.append("states debe ser una lista")
+        states = []
+    state_keys: set = set()
+    for index, state in enumerate(states):
+        tag = f"states[{index}]"
+        if not isinstance(state, dict):
+            errors.append(f"{tag} debe ser un objeto")
+            continue
+        entity = state.get("entity")
+        if not isinstance(entity, str) or entity not in concept_ids:
+            errors.append(
+                f"{tag}.entity debe ser un concepto existente: {entity!r}"
+            )
+        field_name = state.get("field")
+        if not isinstance(field_name, str) or not ONTOLOGY_FIELD_RE.match(field_name):
+            errors.append(
+                f"{tag}.field debe empezar por letra y usar letras, números, _ o -"
+            )
+        else:
+            key = (entity, field_name)
+            if key in state_keys:
+                errors.append(
+                    f"estado duplicado: {entity}.{field_name}"
+                )
+            state_keys.add(key)
+        state_type = state.get("type")
+        if state_type not in ONTOLOGY_STATE_TYPES:
+            errors.append(
+                f"{tag}.type inválido: {state_type!r} "
+                f"(usa {sorted(ONTOLOGY_STATE_TYPES)})"
+            )
+        unit = state.get("unit")
+        if unit is not None and not isinstance(unit, str):
+            errors.append(f"{tag}.unit debe ser un texto o null")
+        bounds = state.get("range")
+        if bounds is not None:
+            valid_bounds = (
+                isinstance(bounds, list) and len(bounds) == 2
+                and all(_ontology_number(value) for value in bounds)
+            )
+            if not valid_bounds:
+                errors.append(f"{tag}.range debe ser [min, max] numérico")
+            elif float(bounds[0]) > float(bounds[1]):
+                errors.append(f"{tag}.range tiene min > max")
+            elif state_type not in {"int", "float"}:
+                errors.append(f"{tag}.range solo aplica a int o float")
+        values = state.get("values")
+        if state_type == "enum":
+            valid_values = (
+                isinstance(values, list) and bool(values)
+                and all(isinstance(value, str) and value.strip() for value in values)
+            )
+            if not valid_values:
+                errors.append(f"{tag}.values debe ser una lista de textos no vacía")
+            elif len(set(values)) != len(values):
+                errors.append(f"{tag}.values contiene duplicados")
+        elif values is not None:
+            errors.append(f"{tag}.values solo aplica a type=enum")
+        if not isinstance(state.get("description"), str):
+            errors.append(f"{tag}.description debe ser un texto")
+
+    # -- invariants -------------------------------------------------------
+    invariants = data.get("invariants")
+    if invariants is None:
+        invariants = []
+    elif not isinstance(invariants, list):
+        errors.append("invariants debe ser una lista")
+        invariants = []
+    invariant_ids: set = set()
+    for index, invariant in enumerate(invariants):
+        tag = f"invariants[{index}]"
+        if not isinstance(invariant, dict):
+            errors.append(f"{tag} debe ser un objeto")
+            continue
+        iid = invariant.get("id")
+        if not isinstance(iid, str) or not ONTOLOGY_NAME_RE.match(iid):
+            errors.append(
+                f"{tag}.id debe ser un slug (minúsculas, números, _ o -)"
+            )
+        elif iid in invariant_ids:
+            errors.append(f"id de invariante duplicado: {iid}")
+        else:
+            invariant_ids.add(iid)
+        statement = invariant.get("statement")
+        if not isinstance(statement, str) or not statement.strip():
+            errors.append(f"{tag}.statement debe ser un texto no vacío")
+        if invariant.get("severity") not in ONTOLOGY_INVARIANT_SEVERITIES:
+            errors.append(
+                f"{tag}.severity inválida: {invariant.get('severity')!r} "
+                f"(usa {sorted(ONTOLOGY_INVARIANT_SEVERITIES)})"
+            )
+
+    # -- events -----------------------------------------------------------
+    events = data.get("events")
+    if events is None:
+        events = []
+    elif not isinstance(events, list):
+        errors.append("events debe ser una lista")
+        events = []
+    event_ids: set = set()
+    for index, event in enumerate(events):
+        tag = f"events[{index}]"
+        if not isinstance(event, dict):
+            errors.append(f"{tag} debe ser un objeto")
+            continue
+        eid = event.get("id")
+        if not isinstance(eid, str) or not ONTOLOGY_NAME_RE.match(eid):
+            errors.append(
+                f"{tag}.id debe ser un slug (minúsculas, números, _ o -)"
+            )
+        elif eid in event_ids:
+            errors.append(f"id de evento duplicado: {eid}")
+        else:
+            event_ids.add(eid)
+        for field in ("trigger", "effect"):
+            value = event.get(field)
+            if not isinstance(value, str) or not value.strip():
+                errors.append(f"{tag}.{field} debe ser un texto no vacío")
+        if not isinstance(event.get("description"), str):
+            errors.append(f"{tag}.description debe ser un texto")
+
     # -- certification ----------------------------------------------------
     certification = data.get("certification")
     if not isinstance(certification, dict):
@@ -1103,6 +1273,66 @@ def render_ontology_markdown(data: Dict[str, Any]) -> str:
                 lines.append(f"  - {description}")
     else:
         lines.append("_(sin conceptos)_")
+    lines.extend(["", "## Actores", ""])
+    actors = data.get("actors") or []
+    if actors:
+        for actor in actors:
+            actor = actor if isinstance(actor, dict) else {}
+            description = actor.get("description") or ""
+            suffix = f" — {description}" if description else ""
+            lines.append(
+                f"- `{actor.get('id', '')}` ({actor.get('kind', '')}) "
+                f"{actor.get('label', '')}{suffix}"
+            )
+    else:
+        lines.append("_(sin actores)_")
+    lines.extend(["", "## Estados", ""])
+    states = data.get("states") or []
+    if states:
+        for state in states:
+            state = state if isinstance(state, dict) else {}
+            detail = state.get("type", "")
+            if state.get("unit"):
+                detail += f", {state['unit']}"
+            bounds = state.get("range")
+            if isinstance(bounds, list) and len(bounds) == 2:
+                detail += f", rango {bounds[0]}–{bounds[1]}"
+            values = state.get("values")
+            if isinstance(values, list) and values:
+                detail += ", valores " + ", ".join(str(value) for value in values)
+            description = state.get("description") or ""
+            suffix = f" — {description}" if description else ""
+            lines.append(
+                f"- `{state.get('entity', '')}.{state.get('field', '')}`: "
+                f"{detail}{suffix}"
+            )
+    else:
+        lines.append("_(sin estados)_")
+    lines.extend(["", "## Invariantes", ""])
+    invariants = data.get("invariants") or []
+    if invariants:
+        for invariant in invariants:
+            invariant = invariant if isinstance(invariant, dict) else {}
+            lines.append(
+                f"- [{invariant.get('severity', '')}] "
+                f"{invariant.get('statement', '')} "
+                f"(`{invariant.get('id', '')}`)"
+            )
+    else:
+        lines.append("_(sin invariantes)_")
+    lines.extend(["", "## Eventos", ""])
+    events = data.get("events") or []
+    if events:
+        for event in events:
+            event = event if isinstance(event, dict) else {}
+            description = event.get("description") or ""
+            suffix = f" — {description}" if description else ""
+            lines.append(
+                f"- `{event.get('id', '')}`: {event.get('trigger', '')} → "
+                f"{event.get('effect', '')}{suffix}"
+            )
+    else:
+        lines.append("_(sin eventos)_")
     lines.extend(["", "## Relaciones", ""])
     relations = data.get("relations") or []
     if relations:
@@ -1184,6 +1414,34 @@ def ontology_prompt_text(data: Dict[str, Any]) -> str:
     else:
         lines.append("Conceptos: (ninguno)")
 
+    actors = [a for a in (data.get("actors") or []) if isinstance(a, dict)]
+    if actors:
+        shown = [
+            f"{a.get('id', '?')} ({a.get('kind', '')})" for a in actors[:6]
+        ]
+        more = f" (+{len(actors) - 6} más)" if len(actors) > 6 else ""
+        lines.append("Actores: " + ", ".join(shown) + more)
+
+    states = [s for s in (data.get("states") or []) if isinstance(s, dict)]
+    if states:
+        shown = [
+            f"{s.get('entity', '?')}.{s.get('field', '?')}:{s.get('type', '')}"
+            for s in states[:10]
+        ]
+        more = f" (+{len(states) - 10} más)" if len(states) > 10 else ""
+        lines.append("Estados: " + ", ".join(shown) + more)
+
+    invariants = [
+        i for i in (data.get("invariants") or []) if isinstance(i, dict)
+    ]
+    if invariants:
+        shown = [
+            f"[{i.get('severity', '')}] {truncate(str(i.get('statement', '')), 140)}"
+            for i in invariants[:4]
+        ]
+        more = f" (+{len(invariants) - 4} más)" if len(invariants) > 4 else ""
+        lines.append("Invariantes: " + " | ".join(shown) + more)
+
     metrics = [m for m in (data.get("metrics") or []) if isinstance(m, dict)]
     if metrics:
         shown = [
@@ -1208,6 +1466,10 @@ def format_ontology_summary(data: Dict[str, Any]) -> str:
         f"🧠 Ontología: {data.get('project', '')}",
         f"   Certificación: {cert_line}",
         f"   Conceptos: {len(data.get('concepts') or [])} · "
+        f"Estados: {len(data.get('states') or [])} · "
+        f"Invariantes: {len(data.get('invariants') or [])} · "
+        f"Eventos: {len(data.get('events') or [])}",
+        f"   Actores: {len(data.get('actors') or [])} · "
         f"Relaciones: {len(data.get('relations') or [])} · "
         f"Mappings: {len(data.get('mappings') or [])} · "
         f"Métricas: {len(data.get('metrics') or [])} · "
