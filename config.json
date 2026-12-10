@@ -203,6 +203,18 @@
           "-v"
         ]
       ],
+      "gates": [
+        {
+          "id": "unit-tests",
+          "category": "test",
+          "command": ["python3", "-m", "unittest", "discover", "-s", "tests", "-v"]
+        },
+        {
+          "id": "syntax",
+          "category": "typecheck",
+          "command": ["python3", "-m", "py_compile", "slugify.py"]
+        }
+      ],
       "eval_commands": [
         [
           "python3",
@@ -256,6 +268,23 @@
           "build"
         ]
       ],
+      "gates": [
+        {
+          "id": "typecheck",
+          "category": "typecheck",
+          "command": ["npm", "run", "typecheck"]
+        },
+        {
+          "id": "tests",
+          "category": "test",
+          "command": ["npm", "test"]
+        },
+        {
+          "id": "build",
+          "category": "build",
+          "command": ["npm", "run", "build"]
+        }
+      ],
       "eval_commands": [
         [
           "node",
@@ -281,6 +310,23 @@
           "build"
         ]
       ],
+      "gates": [
+        {
+          "id": "typecheck",
+          "category": "typecheck",
+          "command": ["npm", "run", "typecheck"]
+        },
+        {
+          "id": "tests",
+          "category": "test",
+          "command": ["npm", "test"]
+        },
+        {
+          "id": "build",
+          "category": "build",
+          "command": ["npm", "run", "build"]
+        }
+      ],
       "eval_commands": [
         [
           "node",
@@ -290,6 +336,29 @@
       ],
       "protected_paths": [
         "LICENSE"
+      ]
+    },
+    "openthock": {
+      "gates": [
+        {
+          "id": "checks",
+          "category": "test",
+          "command": ["make", "check"]
+        },
+        {
+          "id": "build",
+          "category": "build",
+          "command": ["swift", "build"]
+        }
+      ]
+    },
+    "dotfiles": {
+      "gates": [
+        {
+          "id": "shell-syntax",
+          "category": "lint",
+          "command": ["sh", "-n", "scripts/create.sh"]
+        }
       ]
     }
   },
