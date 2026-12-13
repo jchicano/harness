@@ -376,6 +376,34 @@
           "skill": "feature-nueva"
         }
       ]
+    },
+    "slugify-unicode": {
+      "repo": "harness-sandbox",
+      "preset": "eco",
+      "mode": "standard",
+      "variants": [
+        {
+          "name": "baseline"
+        },
+        {
+          "name": "con-skill",
+          "skill": "feature-nueva"
+        }
+      ]
+    },
+    "slugify-truncate": {
+      "repo": "harness-sandbox",
+      "preset": "eco",
+      "mode": "standard",
+      "variants": [
+        {
+          "name": "baseline"
+        },
+        {
+          "name": "con-skill",
+          "skill": "feature-nueva"
+        }
+      ]
     }
   },
   "blocked_patterns": [
